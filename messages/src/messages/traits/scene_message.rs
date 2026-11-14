@@ -188,7 +188,7 @@ pub trait SceneMessage :
     ///
     /// Converts this message to the serialization format used for guest messages
     ///
-    #[cfg(any(feature="postcard", target_family="wasm"))]
+    #[cfg(all(feature="postcard", not(target_family="wasm")))]
     #[inline]
     fn to_guest_message(self, context: &impl SerializationContext) -> Result<Vec<u8>, SceneSendError<Self>> {
         let _ = context;
@@ -199,12 +199,32 @@ pub trait SceneMessage :
     ///
     /// Converts this message from the serialization format used for guest messages
     ///
-    #[cfg(any(feature="postcard", target_family="wasm"))]
+    #[cfg(all(feature="postcard", not(target_family="wasm")))]
     #[inline]
     fn from_guest_message(value: &[u8], context: &impl SerializationContext) -> Result<Self, SceneSendError<()>> {
         let _ = context;
         postcard::from_bytes(value)
             .map_err(move |postcard_error| SceneSendError::CannotDeserialize((), format!("{:?}", postcard_error)))
+    }
+
+    ///
+    /// Converts this message to the serialization format used for guest messages
+    ///
+    #[cfg(target_family="wasm")]
+    fn to_guest_message(self, context: &impl SerializationContext) -> Result<Vec<u8>, SceneSendError<Self>> {
+        let _ = context;
+        postcard::to_allocvec(&self)
+            .map_err(move |postcard_error| SceneSendError::CannotSerialize(self, "Serialization failed".into()))
+    }
+
+    ///
+    /// Converts this message from the serialization format used for guest messages
+    ///
+    #[cfg(target_family="wasm")]
+    fn from_guest_message(value: &[u8], context: &impl SerializationContext) -> Result<Self, SceneSendError<()>> {
+        let _ = context;
+        postcard::from_bytes(value)
+            .map_err(move |postcard_error| SceneSendError::CannotDeserialize((), "Deserialization failed".into()))
     }
 }
 
