@@ -14,7 +14,7 @@ mod subscription;
 
 pub use control::*;
 pub use control_ext::*;
-pub use error::*;
+pub (crate) use error::*;
 pub use error_ext::*;
 pub use outside::*;
 pub use log::*;

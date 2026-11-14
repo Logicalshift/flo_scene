@@ -11,9 +11,6 @@ use futures::{pin_mut};
 use std::str;
 use std::thread;
 use std::io::{BufRead};
-use std::borrow::*;
-
-use serde::*;
 
 ///
 /// An input subprogram that reads from a `Read` object on request

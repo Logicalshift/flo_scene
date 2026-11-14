@@ -1,6 +1,6 @@
 use crate::host::scene_context::*;
 
-use super::log::*;
+use flo_scene_messages::prelude::*;
 
 use futures::prelude::*;
 
