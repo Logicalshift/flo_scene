@@ -8,10 +8,12 @@ use serde::*;
 use serde::de::{Error as DeError};
 use serde::ser::{Error as SeError};
 
-use std::marker::{PhantomData};
-use std::pin::*;
-use std::sync::*;
-use std::task::{Context, Poll};
+use core::marker::{PhantomData};
+use core::pin::*;
+use core::task::{Context, Poll};
+
+#[cfg(feature="json")]
+use alloc::sync::*;
 
 ///
 /// A query request is a type of message representing a request for a query response of a particular type
@@ -70,7 +72,7 @@ impl<TResponseData: 'static + Send + SceneMessage> SceneMessage for QueryRespons
     fn serializable() -> bool { false }
 
     fn initialise(scene: &mut impl InitialisationContext) {
-        use std::iter;
+        use core::iter;
 
         let filters = iter::empty::<FilterHandle>();
 
@@ -115,7 +117,7 @@ impl<TResponseData: 'static + Send + SceneMessage> SceneMessage for QueryRespons
     }
 
     #[inline]
-    fn message_type_name() -> String { format!("flo_scene::QueryResponse<{}>", std::any::type_name::<TResponseData>()) }
+    fn message_type_name() -> String { format!("flo_scene::QueryResponse<{}>", core::any::type_name::<TResponseData>()) }
 
     #[cfg(any(feature="postcard", target_family="wasm"))]
     #[inline]
@@ -124,12 +126,12 @@ impl<TResponseData: 'static + Send + SceneMessage> SceneMessage for QueryRespons
 
         // Create a serialized stream of messages from the stream, and use the context to pass it to the guest
         let QueryResponse(query_stream) = self;
-        let serialized_stream           = query_stream.flat_map(|val| stream::iter(postcard::to_stdvec(&val)));
+        let serialized_stream           = query_stream.flat_map(|val| stream::iter(postcard::to_allocvec(&val)));
         let serialized_stream           = context.send_stream(serialized_stream.boxed()).map_err(|err| err.map(|_| QueryResponse(stream::empty().boxed())))?;
 
         // Serialize the response itself
         let serialized_response         = SerializedQueryResponse(serialized_stream);
-        let serialized_response         = postcard::to_stdvec(&serialized_response).map_err(|err| SceneSendError::CannotSerialize(QueryResponse(stream::empty().boxed()), format!("{:?}", err)))?;
+        let serialized_response         = postcard::to_allocvec(&serialized_response).map_err(|err| SceneSendError::CannotSerialize(QueryResponse(stream::empty().boxed()), format!("{:?}", err)))?;
 
         // Created a guest message
         Ok(serialized_response)
@@ -251,7 +253,7 @@ impl<TResponseData: 'static + Send + Unpin> QueryResponse<TResponseData> {
     /// Creates a query response that sends a single item of data
     ///
     pub fn with_data(item: TResponseData) -> Self {
-        use std::iter;
+        use core::iter;
         QueryResponse(stream::iter(iter::once(item)).boxed())
     }
 
