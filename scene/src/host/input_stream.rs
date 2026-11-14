@@ -266,13 +266,6 @@ where
     TMessage: 'static + Send,
 {
     ///
-    /// Retrieves the scene core for this input stream if there is one
-    ///
-    pub (crate) fn scene_core(&self) -> Option<Arc<Mutex<SceneCore>>> {
-        self.scene_core.upgrade()
-    }
-
-    ///
     /// Adds a message to this core if there's space for it, returning the waker to be called if successful (the waker must be called with the core unlocked)
     ///
     pub (crate) fn send(&mut self, source: SubProgramId, message: TMessage) -> Result<Option<Waker>, TMessage> {
@@ -309,16 +302,6 @@ where
     ///
     pub (crate) fn wake_when_slots_available(&mut self, context: &mut Context) {
         self.when_slots_available.push_back(context.waker().clone());
-    }
-
-    ///
-    /// Returns the size of the buffer that this stream allows
-    ///
-    /// The stream can queue up one more message than this number: this is the number of messages this input stream
-    /// can buffer before the sender needs to yield.
-    ///
-    pub (crate) fn num_slots(&self) -> usize {
-        self.max_waiting
     }
 
     ///

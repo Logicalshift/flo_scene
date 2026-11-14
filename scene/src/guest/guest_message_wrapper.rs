@@ -1,5 +1,4 @@
 use flo_scene_messages::prelude::*;
-use flo_scene_guest::guest_types::*;
 
 use serde::*;
 

@@ -52,7 +52,7 @@ impl SceneMessage for WasmControl {
         scene.connect_programs((), Self::default_target(), StreamId::with_message_type::<Self>()).unwrap();
 
         // Run the default subprogram at this location
-        scene.add_subprogram(Self::default_target().target_sub_program().unwrap(), |input, context| wasm_control_subprogram(input, context), 1);
+        scene.add_subprogram(Self::default_target().target_sub_program().unwrap(), |input, context| wasm_control_subprogram(input, context), 1).unwrap();
     }
 }
 

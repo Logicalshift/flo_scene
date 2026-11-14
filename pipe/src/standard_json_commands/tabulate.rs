@@ -155,7 +155,7 @@ fn tabulate<'a>(_arguments: &TabulateArguments, values: impl Iterator<Item=&'a s
 /// Function that implements the 'tabulate' command, which reads from an input pipe and generates a table from it
 /// in markdown format.
 ///
-pub fn command_tabulate(arguments: &JsonParameter, context: SceneContext) -> impl Future<Output=()> {
+pub fn command_tabulate(_arguments: &JsonParameter, context: SceneContext) -> impl Future<Output=()> {
     let arguments = TabulateArguments {  };
 
     async move {
