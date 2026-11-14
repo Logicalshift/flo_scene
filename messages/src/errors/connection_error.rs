@@ -29,6 +29,9 @@ pub enum ConnectionError {
     // Something cancelled the connection
     Cancelled,
 
+    /// Error failed to decode from the guest side
+    UnknownGuestError,
+
     /// The subprogram a context belongs to is no longer running
     SubProgramNotRunning,
 
