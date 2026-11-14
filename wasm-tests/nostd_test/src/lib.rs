@@ -7,13 +7,22 @@ use flo_scene_guest::messages::*;
 use serde::*;
 use futures::prelude::*;
 
-use alloc::string::*;
+use alloc::string::{String};
+use core::panic::{PanicInfo};
 
 extern crate wee_alloc;
 
 // Use `wee_alloc` as the global allocator.
 #[global_allocator]
 static ALLOC: wee_alloc::WeeAlloc = wee_alloc::WeeAlloc::INIT;
+
+// As this is a no_std crate, we need to supply our own panic handler. This also acts as a check that std isn't
+// being linked in: if any dependency pulls in std, this will fail to build with a duplicate `panic_impl` lang item.
+#[cfg(not(test))]
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
+}
 
 /// All the test program does is re-send the sample messages sent to it, which gives a basic test of a running subprogram
 #[derive(Serialize, Deserialize, Debug)]
