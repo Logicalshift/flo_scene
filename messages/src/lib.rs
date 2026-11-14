@@ -8,13 +8,17 @@
 #[macro_use]
 extern crate alloc;
 
+pub mod core;
 pub mod errors;
+pub mod io;
 pub mod messages;
 pub mod no_std;
+pub mod test;
 
 pub mod prelude {
     pub use crate::errors::*;
     pub use crate::messages::*;
+    pub use crate::core::*;
     pub use crate::no_std;
 
     pub use uuid;
