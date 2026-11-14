@@ -3,6 +3,7 @@ use crate::commands::*;
 use flo_scene::*;
 use flo_scene::commands::*;
 use flo_scene::programs::*;
+use flo_scene::messages::*;
 
 use futures::prelude::*;
 use serde::*;

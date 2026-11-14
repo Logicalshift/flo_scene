@@ -1,5 +1,4 @@
 use super::control::*;
-use super::query::*;
 use crate::host::commands::*;
 use crate::host::error::*;
 use crate::host::input_stream::*;

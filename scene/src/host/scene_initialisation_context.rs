@@ -2,6 +2,7 @@ use crate::host::error::*;
 use crate::host::scene_core::*;
 use crate::host::input_stream::*;
 use crate::host::scene_context::*;
+use crate::host::serialization::*;
 use crate::host::stream_type_functions::*;
 
 use flo_scene_messages::prelude::*;
@@ -33,6 +34,25 @@ impl InitialisationContext for SceneInitialisationContext {
         let stream = stream.into();
 
         SceneCore::connect_programs(&self.scene_core, source, target, stream)
+    }
+    
+    fn serialization_function<TSourceType, TTargetType>(&mut self) -> Result<Arc<impl 'static + Send + Sync + Fn(TSourceType) -> Result<TTargetType, TSourceType>>, &'static str>
+    where
+        TSourceType: 'static + SceneMessage,
+        TTargetType: 'static + SceneMessage,
+    {
+        serialization_function::<TSourceType, TTargetType>()
+    }
+    
+    fn install_serializable_type<TMessageType, TSerializedType>(
+        &mut self,
+        serialize:   impl 'static + Send + Sync + Fn(TMessageType)     -> Result<TSerializedType, SceneSendError<TMessageType>>, 
+        deserialize: impl 'static + Send + Sync + Fn(&TSerializedType) -> Result<TMessageType, SceneSendError<()>>) -> Result<(), &'static str>
+    where
+        TSerializedType:    'static + Send,
+        TMessageType:       'static + SceneMessage,
+    {
+        install_serializable_type(serialize, deserialize)
     }
 }
 

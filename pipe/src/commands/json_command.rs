@@ -3,6 +3,7 @@ use super::command_response::*;
 use flo_scene::*;
 use flo_scene::commands::*;
 use flo_scene::programs::*;
+use flo_scene::messages::*;
 
 use once_cell::sync::{Lazy};
 use serde::*;

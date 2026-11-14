@@ -1,7 +1,6 @@
 use crate::host::*;
 use crate::host::stream_type_functions::*;
 use super::control::*;
-use super::query::*;
 
 use flo_scene_messages::prelude::*;
 
