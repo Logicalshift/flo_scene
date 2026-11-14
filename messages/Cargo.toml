@@ -28,3 +28,6 @@ spin        = { version = "0.10", default-features = false, features = [ "mutex"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 postcard    = { version = "1.0", default-features = false, features = [ "alloc" ] }
+
+[dev-dependencies]
+futures     = { version = "0.3", default-features = false, features = [ "alloc", "std" ] }
