@@ -1,6 +1,7 @@
 use crate::error::*;
 
 use flo_scene::{SubProgramId, SerializationId};
+use flo_scene::error::{ConnectionError, SceneSendError};
 use flo_scene::guest::*;
 
 use postcard;
@@ -185,10 +186,10 @@ impl WasmModule {
 
     ///
     /// Indicates that an error occurred while connecting a sink
+    /// Only an error code is sent to the guest (to avoid the guest needing to deserialize the full error)
     ///
-    pub fn sink_connection_error(&mut self, runtime: GuestRuntimeHandle, sink: HostSinkHandle, error: Vec<u8>) {
-        // Send the data to the target
-        let error_handle = self.copy_buffer(error);
+    pub fn sink_connection_error(&mut self, runtime: GuestRuntimeHandle, sink: HostSinkHandle, error: &ConnectionError) {
+        let error_code = error.error_code();
 
         // Convert the runtime and target IDs to i32s
         let runtime_id = runtime.0 as i32;
@@ -197,15 +198,15 @@ impl WasmModule {
         // Tell the runtime that the sink has a connection error
         let store   = &mut self.store;
         let runtime = &self.runtime;
-        runtime.sink_connection_error.call(store, runtime_id, sink_id, error_handle).unwrap();
+        runtime.sink_connection_error.call(store, runtime_id, sink_id, error_code).unwrap();
     }
 
     ///
     /// Indicates that an error occurred while sending to a sink
+    /// Only an error code is sent to the guest (to avoid the guest needing to deserialize the full error)
     ///
-    pub fn sink_send_error(&mut self, runtime: GuestRuntimeHandle, sink: HostSinkHandle, error: Vec<u8>) {
-        // Send the data to the target
-        let error_handle = self.copy_buffer(error);
+    pub fn sink_send_error(&mut self, runtime: GuestRuntimeHandle, sink: HostSinkHandle, error: &SceneSendError<Vec<u8>>) {
+        let error_code = error.error_code();
 
         // Convert the runtime and target IDs to i32s
         let runtime_id = runtime.0 as i32;
@@ -214,7 +215,7 @@ impl WasmModule {
         // Tell the runtime that the sink has a send error
         let store   = &mut self.store;
         let runtime = &self.runtime;
-        runtime.sink_send_error.call(store, runtime_id, sink_id, error_handle).unwrap();
+        runtime.sink_send_error.call(store, runtime_id, sink_id, error_code).unwrap();
     }
 
     ///
@@ -299,8 +300,8 @@ impl WasmModule {
         match action {
             SendMessage(sub_program, message)       => { self.send_message(runtime, sub_program, message) }
             Ready(sink_handle)                      => { self.sink_ready(runtime, sink_handle) },
-            SinkConnectionError(sink_handle, error) => { self.sink_connection_error(runtime, sink_handle, postcard::to_stdvec(&error).unwrap()) },
-            SinkError(sink_handle, error)           => { self.sink_send_error(runtime, sink_handle, postcard::to_stdvec(&error).unwrap()) }
+            SinkConnectionError(sink_handle, error) => { self.sink_connection_error(runtime, sink_handle, &error) },
+            SinkError(sink_handle, error)           => { self.sink_send_error(runtime, sink_handle, &error) }
             SendStream(stream_id, msg)              => { self.send_stream(runtime, stream_id, msg) },
             ReadyStream(stream_id)                  => { self.ready_stream(runtime, stream_id) },
             CloseStream(stream_id)                  => { self.close_stream(runtime, stream_id) },
