@@ -1,8 +1,8 @@
-use crate::host::subprogram_id::*;
 use crate::host::input_stream::*;
 use crate::host::scene_context::*;
 
-use super::control::*;
+use flo_scene_messages::prelude::*;
+
 use super::control_ext::*;
 
 use futures::prelude::*;

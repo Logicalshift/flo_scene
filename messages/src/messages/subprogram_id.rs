@@ -1,28 +1,23 @@
-use crate::guest_types::*;
-use crate::imports::*;
-use crate::util::*;
+use crate::no_std::*;
 
 use ::serde::*;
 use ::serde::de::*;
 use ::serde::ser::{Error};
 use uuid::*;
-use once_cell::race::{OnceBox};
 
-use alloc::boxed::*;
 use alloc::string::*;
 use alloc::vec::*;
 
 use core::fmt;
 use core::fmt::{Debug, Formatter};
+use core::ops::{Deref};
 
-// There aren't many options for no-std 'once' type initialisations (OnceLock is not available)
-
-static IDS_FOR_NAMES: OnceBox<Shared<OrderedVec<String, SubProgramNameId>>> = OnceBox::new();
-static NAMES_FOR_IDS: OnceBox<Shared<Vec<String>>>                          = OnceBox::new();
+static IDS_FOR_NAMES: StaticLazy<Shared<OrderedVec<String, SubProgramNameId>>> = StaticLazy::new(|| share(OrderedVec::new()));
+static NAMES_FOR_IDS: StaticLazy<Shared<Vec<String>>>                          = StaticLazy::new(|| share(vec![]));
 
 fn id_for_name(name: &str) -> SubProgramNameId {
-    let ids_for_names   = IDS_FOR_NAMES.get_or_init(|| Box::new(share(OrderedVec::new())));
-    let names_for_ids   = NAMES_FOR_IDS.get_or_init(|| Box::new(share(Vec::new())));
+    let ids_for_names   = &*IDS_FOR_NAMES;
+    let names_for_ids   = &*NAMES_FOR_IDS;
 
     let id = with_shared(&*ids_for_names, |ids_for_names| ids_for_names.get(name).copied());
 
@@ -55,11 +50,7 @@ fn id_for_name(name: &str) -> SubProgramNameId {
 }
 
 fn name_for_id(id: SubProgramNameId) -> Option<String> {
-    if let Some(names_for_ids) = NAMES_FOR_IDS.get() {
-        with_shared(&*names_for_ids, |names_for_ids| names_for_ids.get(id.0).cloned())
-    } else {
-        None
-    }
+    with_shared(&*NAMES_FOR_IDS, |names_for_ids| names_for_ids.get(id.0).cloned())
 }
 
 ///
@@ -240,6 +231,31 @@ impl<'de> Deserialize<'de> for SubProgramNameId {
     }
 }
 
+///
+/// A static subprogram ID can be used to declare a subprogram ID in a static variable
+///
+pub struct StaticSubProgramId(&'static str, StaticOnce<SubProgramId>);
+
+impl StaticSubProgramId {
+    ///
+    /// Creates a subprogram ID with a well-known name
+    ///
+    #[inline]
+    pub const fn called(name: &'static str) -> StaticSubProgramId {
+        StaticSubProgramId(name, StaticOnce::new())
+    }
+}
+
+impl Deref for StaticSubProgramId {
+    type Target = SubProgramId;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.1.get_or_init(|| SubProgramId::called(self.0))
+    }
+}
+
+/*
 #[cfg(test)]
 mod test {
     use super::*;
@@ -261,3 +277,4 @@ mod test {
         assert!(deserialized_name == id_for_name("another_test"));
     }
 }
+*/

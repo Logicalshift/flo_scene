@@ -1,31 +1,27 @@
 use crate::host::error::*;
-use crate::host::filter::*;
-use crate::host::initialisation_context::*;
 use crate::host::input_stream::*;
 use crate::host::output_sink::*;
 use crate::host::scene::*;
 use crate::host::scene_context::*;
 use crate::host::scene_core::*;
-use crate::host::scene_message::*;
+use crate::host::scene_initialisation_context::*;
 use crate::host::serialization::*;
-use crate::host::serialization_context::*;
-use crate::host::stream_source::*;
-use crate::host::stream_target::*;
-use crate::host::subprogram_id::*;
 use crate::host::programs::{SceneControl};
+
+use flo_scene_messages::prelude::*;
 
 #[cfg(feature="guest_programs")]
 use crate::guest::*;
 
 use futures::prelude::*;
 use futures::channel::mpsc::{Sender};
+use futures::future::{BoxFuture};
 use futures::stream::{BoxStream};
 use futures::task::{Waker};
 use once_cell::sync::{Lazy};
 
 use std::any::*;
 use std::collections::*;
-use std::hash::*;
 use std::sync::*;
 
 static STREAM_TYPE_FUNCTIONS: Lazy<RwLock<HashMap<TypeId, StreamTypeFunctions>>> = Lazy::new(|| RwLock::new(HashMap::new()));
@@ -37,10 +33,10 @@ type NotIdleFn                  = Arc<dyn Send + Sync + Fn(&Arc<dyn Send + Sync 
 type UnblockFn                  = Arc<dyn Send + Sync + Fn(&Arc<dyn Send + Sync + Any>) -> Result<(), ConnectionError>>;
 type WaitingForIdleFn           = Arc<dyn Send + Sync + Fn(&Arc<dyn Send + Sync + Any>, usize) -> Result<IdleInputStreamCore, ConnectionError>>;
 type UnblockForIdleFn           = Arc<dyn Send + Sync + Fn(&Arc<dyn Send + Sync + Any>, usize) -> Result<IdleUnblocker, ConnectionError>>;
-type DefaultTargetFn            = Arc<dyn Send + Sync + Fn() -> StreamTarget>;
 type ActiveTargetFn             = Arc<dyn Send + Sync + Fn(&Arc<dyn Send + Sync + Any>) -> Result<StreamTarget, ConnectionError>>;
 type ReconnectSinkFn            = Arc<dyn Send + Sync + Fn(&Arc<Mutex<SceneCore>>, &Arc<dyn Send + Sync + Any>, SubProgramId, StreamTarget) -> Result<Option<Waker>, ConnectionError>>;
 type InitialiseFn               = Arc<dyn Send + Sync + Fn(&Scene)>;
+type DeliverStreamFn            = Arc<dyn Send + Sync + Fn(SubProgramId, Box<dyn Send + Any>, Arc<dyn Send + Sync + Any>) -> Result<BoxFuture<'static, ()>, ConnectionError>>;
 type SendGuestMessagesFn        = Arc<dyn Send + Sync + Fn(StreamTarget, &SceneContext, Box<dyn SerializationContext>) -> Result<Box<dyn 'static + Send + Sink<Vec<u8>, Error=SceneSendError<Vec<u8>>>>, ConnectionError>>;
 
 #[cfg(feature="guest_programs")]
@@ -49,7 +45,10 @@ type RunHostSubProgramFn        = Arc<dyn Send + Sync + Fn(SubProgramId, usize, 
 ///
 /// Functions that work on the 'Any' versions of various streams, used for creating connections
 ///
-struct StreamTypeFunctions {
+pub (crate) struct StreamTypeFunctions {
+    /// TypeID of the input stream core that this represents
+    input_stream_core_type: TypeId,
+
     /// Closes the input to a stream
     close_input: CloseInputFn,
 
@@ -73,14 +72,17 @@ struct StreamTypeFunctions {
     /// Creates a future that will complete if the stream should try to unblock to make the scene idle (usually indicating that some operation has not resolved)
     unblock_for_idle: UnblockForIdleFn,
 
-    /// Returns the default target for this stream type
-    default_target: DefaultTargetFn,
-
     /// Returns the active target for an output sink
     active_target: ActiveTargetFn,
 
     /// Reconnects an output sink core to an input stream
     reconnect_sink: ReconnectSinkFn,
+
+    /// Initialises the message type inside a scene
+    initialise: InitialiseFn,
+
+    /// Sends a BoxStream to an input core
+    deliver_stream: DeliverStreamFn,
 
     /// Runs a host subprogram using this stream type as input and the postcard encoder
     #[cfg(all(feature="postcard", feature="guest_programs"))]
@@ -89,47 +91,6 @@ struct StreamTypeFunctions {
     /// Sends deserialized guest messages from a Vec<u8> sink
     #[cfg(any(feature="postcard", target_family="wasm"))]
     send_guest_messages: SendGuestMessagesFn,
-
-    /// Initialises the message type inside a scene
-    initialise: InitialiseFn,
-}
-
-///
-/// Identifies a stream produced by a subprogram 
-///
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-enum StreamIdType {
-    /// A stream identified by its message type
-    MessageType,
-
-    /// A stream sending data to a specific target
-    Target(StreamTarget),
-}
-
-///
-/// Identifies a stream produced by a subprogram 
-///
-#[derive(Clone, Eq, Debug)]
-pub struct StreamId {
-    stream_id_type:         StreamIdType,
-    message_type_name:      &'static str,
-    message_type:           TypeId,
-    input_stream_core_type: TypeId,
-}
-
-impl PartialEq for StreamId {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.stream_id_type == other.stream_id_type && self.message_type == other.message_type
-    }
-}
-
-impl Hash for StreamId {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.stream_id_type.hash(state);
-        self.message_type.hash(state);
-    }
 }
 
 impl StreamTypeFunctions {
@@ -145,6 +106,8 @@ impl StreamTypeFunctions {
         static FILTERS: Lazy<RwLock<HashMap<TypeId, Vec<FilterHandle>>>> = Lazy::new(|| RwLock::new(HashMap::new()));
 
         StreamTypeFunctions {
+            input_stream_core_type: TypeId::of::<Mutex<InputStreamCore<TMessageType>>>(),
+
             close_input: Arc::new(|input_stream_any| {
                 let input_stream    = input_stream_any.clone().downcast::<Mutex<InputStreamCore<TMessageType>>>().map_err(|_| ConnectionError::UnexpectedConnectionType)?;
                 let waker           = input_stream.lock().unwrap().close();
@@ -194,21 +157,20 @@ impl StreamTypeFunctions {
                 Ok(future)
             }),
 
-            default_target: Arc::new(|| {
-                TMessageType::default_target()
-            }),
-
             active_target: Arc::new(|output_sink_core_any| {
                 let output_sink         = output_sink_core_any.clone().downcast::<Mutex<OutputSinkCore<TMessageType>>>().map_err(|_| ConnectionError::UnexpectedConnectionType)?;
-                let output_sink_target  = output_sink.lock().unwrap().target().clone();
+                let output_sink_locked  = output_sink.lock().unwrap();
+                let output_sink_target  = output_sink_locked.target();
 
-                match &output_sink_target {
+                match output_sink_target {
                     OutputSinkTarget::Disconnected                  => Ok(StreamTarget::Any),
                     OutputSinkTarget::Discard                       => Ok(StreamTarget::None),
                     OutputSinkTarget::Input(input_core)             |
                     OutputSinkTarget::FixedInput(input_core)        |
                     OutputSinkTarget::CloseWhenDropped(input_core)  => {
                         if let Some(input_core) = input_core.upgrade() {
+                            drop(output_sink_locked);
+
                             // Target is the program being run by the input stream core
                             // TODO: properly figure out filters (this will be the 'fake' input program for a filter if a filter is in use)
                             Ok(StreamTarget::Program(input_core.lock().unwrap().target_program_id()))
@@ -222,7 +184,7 @@ impl StreamTypeFunctions {
 
             reconnect_sink: Arc::new(|scene_core, output_sink_core_any, source_program, stream_target| {
                 // Try to create an output sink target for this message type
-                let (new_target, waker) = scene_core.lock().unwrap().sink_for_target::<TMessageType>(&source_program, stream_target)?;
+                let (new_target, waker) = scene_core.lock().unwrap().sink_for_target::<TMessageType>(scene_core, &source_program, stream_target)?;
                 if let Some(waker) = waker { waker.wake(); }
 
                 let output_sink = output_sink_core_any.clone().downcast::<Mutex<OutputSinkCore<TMessageType>>>().map_err(|_| ConnectionError::UnexpectedConnectionType)?;
@@ -238,32 +200,6 @@ impl StreamTypeFunctions {
                 let waker       = OutputSinkCore::set_new_target(&output_sink, new_target);
 
                 Ok(waker)
-            }),
-
-            #[cfg(feature="postcard")]
-            run_host_subprogram_postcard: Arc::new(|program_id, max_waiting, actions, results| 
-                SceneControl::start_program(program_id, move |input: InputStream<TMessageType>, context| async move {
-                    run_host_subprogram(input, context, actions, results).await; 
-                }, max_waiting)),
-
-            #[cfg(any(feature="postcard", target_family="wasm"))]
-            send_guest_messages: Arc::new(|target, context, serialization_context| {
-                // Send to the target
-                let sink = context.send::<TMessageType>(target)?;
-
-                // Deserialize the messages
-                let sink = sink
-                    .sink_map_err(|_| SceneSendError::<Vec<u8>>::ErrorAfterDeserialization)            // The error doesn't preserve the input value, so we can't return it
-                    .with(move |msg: Vec<u8>| {
-                        let deserialized = TMessageType::from_guest_message(&msg, &serialization_context)
-                            .map_err(move |err| err.map(move |_| msg));
-
-                        async move {
-                            deserialized
-                        }
-                    });
-
-                Ok(Box::new(sink))
             }),
 
             initialise: Arc::new(move |scene| {
@@ -308,12 +244,94 @@ impl StreamTypeFunctions {
 
                 // Install the default filters for this type
                 for filter in serialization_filters.iter() {
-                    scene.connect_programs(StreamSource::Filtered(filter.clone()), (), filter.source_stream_id_any().unwrap()).ok();
+                    scene.connect_programs(StreamSource::Filtered(filter.clone()), (), filter.source_stream_id()).ok();
+                }
+
+                // Call any first-use initialisers that are registered for the scene
+                let maybe_first_use = FIRST_USE_FUNCTIONS.read().unwrap().get(&TypeId::of::<TMessageType>()).cloned();
+                if let Some(first_use) = maybe_first_use {
+                    (first_use)(scene);
                 }
 
                 // Call the message-specific initialisation
-                TMessageType::initialise(scene)
+                let mut init_context = SceneInitialisationContext::with_core(scene.core());
+                TMessageType::initialise(&mut init_context)
             }),
+
+            deliver_stream: Arc::new(|source_program, source_stream, input_core| {
+                use futures::task::{Poll};
+
+                let source_stream   = source_stream.downcast::<BoxStream<'static, TMessageType>>().map_err(|_| ConnectionError::UnexpectedConnectionType)?;
+                let input_core      = input_core.downcast::<Mutex<InputStreamCore<TMessageType>>>().map_err(|_| ConnectionError::UnexpectedConnectionType)?;
+
+                let source_stream   = *source_stream;
+
+                Ok(async move {
+                    // Future that reads from the source stream and puts the values into the target input core
+                    let mut source_stream = source_stream;
+                    while let Some(msg) = source_stream.next().await {
+                        let mut msg = Some(msg);
+                        // Try to send the message
+                        let still_running = future::poll_fn(|context| {
+                            let mut locked_input = input_core.lock().unwrap();
+
+                            match locked_input.send(source_program, msg.take().unwrap()) {
+                                Ok(waker) => {
+                                    drop(locked_input);
+                                    if let Some(waker) = waker { waker.wake(); }
+                                    Poll::Ready(true)
+                                }
+
+                                Err(old_msg) => {
+                                    // If closed, then stop
+                                    if locked_input.is_closed() {
+                                        Poll::Ready(false)
+                                    } else {
+                                        // Store the old message
+                                        msg = Some(old_msg);
+
+                                        // Retry when a slot is available
+                                        locked_input.wake_when_slots_available(context);
+                                        Poll::Pending
+                                    }
+                                }
+                            }
+                        }).await;
+
+                        // Stop if the input stream is no longer running
+                        if !still_running {
+                            break;
+                        }
+                    }
+                }.boxed())
+            }),
+
+            #[cfg(feature="postcard")]
+            run_host_subprogram_postcard: Arc::new(|program_id, max_waiting, actions, results| 
+                SceneControl::start_program(program_id, move |input: InputStream<TMessageType>, context| async move {
+                    run_host_subprogram(input, context, actions, results).await; 
+                }, max_waiting)),
+
+            #[cfg(any(feature="postcard", target_family="wasm"))]
+            send_guest_messages: Arc::new(|target, context, serialization_context| {
+                // Send to the target
+                let sink = context.send::<TMessageType>(target)?;
+
+                // Deserialize the messages
+                let sink = sink
+                    .sink_map_err(|_| SceneSendError::<Vec<u8>>::ErrorAfterDeserialization)            // The error doesn't preserve the input value, so we can't return it
+                    .with(move |msg: Vec<u8>| {
+                        let deserialized = TMessageType::from_guest_message(&msg, &serialization_context)
+                            .map_err(move |err| err.map(move |_| msg));
+
+                        async move {
+                            deserialized
+                        }
+                    });
+
+                Ok(Box::new(sink))
+            }),
+
         }
     }
 
@@ -329,6 +347,22 @@ impl StreamTypeFunctions {
 
         stream_type_functions.entry(type_id)
             .or_insert_with(|| StreamTypeFunctions::for_message_type::<TMessageType>());
+    }
+
+    ///
+    /// True if the functions for the message of the specified type have had their stream type functions declared
+    ///
+    pub fn contains(message_type: &TypeId) -> bool {
+        let stream_type_functions = STREAM_TYPE_FUNCTIONS.read().unwrap();
+
+        stream_type_functions.contains_key(message_type)
+    }
+
+    pub fn input_stream_core_type(type_id: &TypeId) -> Option<TypeId> {
+        let stream_type_functions = STREAM_TYPE_FUNCTIONS.read().unwrap();
+
+        stream_type_functions.get(type_id)
+            .map(|all_functions| all_functions.input_stream_core_type)
     }
 
     pub fn close_input(type_id: &TypeId) -> Option<CloseInputFn> {
@@ -380,13 +414,6 @@ impl StreamTypeFunctions {
             .map(|all_functions| Arc::clone(&all_functions.unblock_for_idle))
     }
 
-    pub fn default_target(type_id: &TypeId) -> Option<DefaultTargetFn> {
-        let stream_type_functions = STREAM_TYPE_FUNCTIONS.read().unwrap();
-
-        stream_type_functions.get(type_id)
-            .map(|all_functions| Arc::clone(&all_functions.default_target))
-    }
-
     pub fn active_target(type_id: &TypeId) -> Option<ActiveTargetFn> {
         let stream_type_functions = STREAM_TYPE_FUNCTIONS.read().unwrap();
 
@@ -399,6 +426,13 @@ impl StreamTypeFunctions {
 
         stream_type_functions.get(type_id)
             .map(|all_functions| Arc::clone(&all_functions.reconnect_sink))
+    }
+
+    pub fn deliver_stream(type_id: &TypeId) -> Option<DeliverStreamFn> {
+        let stream_type_functions = STREAM_TYPE_FUNCTIONS.read().unwrap();
+
+        stream_type_functions.get(type_id)
+            .map(|all_functions| Arc::clone(&all_functions.deliver_stream))
     }
 
     #[cfg(all(feature="postcard", feature="guest_programs"))]
@@ -425,109 +459,45 @@ impl StreamTypeFunctions {
     }
 }
 
-impl StreamId {
-    ///
-    /// ID of a stream that generates a particular type of data
-    ///
-    pub fn with_message_type<TMessageType>() -> Self 
-    where
-        TMessageType: 'static + SceneMessage,
-    {
-        StreamTypeFunctions::add::<TMessageType>();
+// TODO: only the `run_host_subprogram_postcard` actually needs to be public
 
-        StreamId {
-            stream_id_type:         StreamIdType::MessageType,
-            message_type_name:      type_name::<TMessageType>(),
-            message_type:           TypeId::of::<TMessageType>(),
-            input_stream_core_type: TypeId::of::<Mutex<InputStreamCore<TMessageType>>>(),
-        }
-    }
+///
+/// Extensions for TypeId that allows arbitrary types to be used in flo_scene streams
+///
+pub trait StreamTypeFunctionsExt {
+    fn input_stream_core_type(&self) -> Result<TypeId, ConnectionError>;
+    fn close_input(&self, input_stream: &Arc<dyn Send + Sync + Any>) -> Result<Option<Waker>, ConnectionError>;
+    fn is_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<bool, ConnectionError>;
+    fn can_be_unblocked(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<bool, ConnectionError>;
+    fn not_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<Box<dyn Any + Send>, ConnectionError>;
+    fn unblock(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<(), ConnectionError>;
+    fn waiting_for_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>, max_idle_queue_len: usize) -> Result<IdleInputStreamCore, ConnectionError>;
+    fn unblock_for_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>, max_idle_queue_len: usize) -> Result<IdleUnblocker, ConnectionError>;
+    fn initialise_in_scene(&self, scene: &Scene) -> Result<(), ConnectionError>;
+    fn active_target_for_output_sink(&self, output_sink_core: &Arc<dyn Send + Sync + Any>) -> Result<StreamTarget, ConnectionError>;
+    fn active_program_for_output_sink(&self, output_sink_core: &Arc<dyn Send + Sync + Any>) -> Option<SubProgramId>;
+    fn reconnect_output_sink(&self, scene_core: &Arc<Mutex<SceneCore>>, output_sink_core: &Arc<dyn Send + Sync + Any>, source_program: SubProgramId, new_target: StreamTarget) -> Result<Option<Waker>, ConnectionError>;
+    fn deliver_stream(&self, source_program_id: SubProgramId, source_stream: Box<dyn Send + Any>, input_core: Arc<dyn Send + Sync + Any>) -> Result<BoxFuture<'static, ()>, ConnectionError>;
+    #[cfg(all(feature="postcard", feature="guest_programs"))]
+    fn run_host_subprogram_postcard(&self, program_id: SubProgramId, max_input_waiting: usize, actions: Sender<GuestAction>, results: impl 'static + Send + Stream<Item=GuestResult>) -> Result<SceneControl, ConnectionError>;
+    #[cfg(any(feature="postcard", target_family="wasm"))]
+    fn send_guest_messages(&self, target: StreamTarget, context: &SceneContext, serialization_context: impl 'static + SerializationContext) -> Result<Box<dyn 'static + Send + Sink<Vec<u8>, Error=SceneSendError<Vec<u8>>>>, ConnectionError>;
+}
 
-    ///
-    /// ID of a stream that is assigned to a particular target
-    ///
-    pub fn for_target(&self, target: impl Into<StreamTarget>) -> Self {
-        StreamId {
-            stream_id_type:         StreamIdType::Target(target.into()),
-            message_type_name:      self.message_type_name,
-            message_type:           self.message_type,
-            input_stream_core_type: self.input_stream_core_type,
-        }
-    }
-
-    ///
-    /// Returns a stream ID that has no target program but is otherwise the same as the current stream
-    ///
-    pub fn as_message_type(&self) -> Self {
-        StreamId {
-            stream_id_type:         StreamIdType::MessageType,
-            message_type_name:      self.message_type_name,
-            message_type:           self.message_type,
-            input_stream_core_type: self.input_stream_core_type,
-        }
-    }
-
-    ///
-    /// The target that was requested when this stream was created (Any for streams that just specify a message type)
-    ///
-    pub (crate) fn requested_target(&self) -> StreamTarget {
-        match &self.stream_id_type {
-            StreamIdType::MessageType       => StreamTarget::Any,
-            StreamIdType::Target(target)    => target.clone(),
-        }
-    }
-
-    ///
-    /// None if this stream ID is not for a specific target, otherwise the program ID of the target that this stream is for
-    ///
-    pub fn target_program(&self) -> Option<SubProgramId> {
-        match self.stream_id_type {
-            StreamIdType::MessageType                                   => None,
-            StreamIdType::Target(StreamTarget::Program(target_id))      => Some(target_id),
-            StreamIdType::Target(StreamTarget::Filtered(_, target_id))  => Some(target_id),
-            StreamIdType::Target(_)                                     => None,
-        }
-    }
-
-    ///
-    /// The type of message that can be sent to this stream
-    ///
-    pub fn message_type(&self) -> TypeId {
-        self.message_type
-    }
-
-    ///
-    /// The name of the Rust type that is the expected type name for this stream
-    ///
-    pub fn message_type_name(&self) -> String {
-        self.message_type_name.into()
-    }
-
-    ///
-    /// Returns the default target defined for the message type represented by this stream ID
-    ///
-    pub fn default_target(&self) -> StreamTarget {
-        let message_type = self.message_type();
-
-        if let Some(default_target) = StreamTypeFunctions::default_target(&message_type) {
-            default_target()
-        } else {
-            StreamTarget::None
-        }
-    }
-
+impl StreamTypeFunctionsExt for TypeId {
     ///
     /// The type of the `Mutex<InputStreamCore<...>>` that will be used for the stream id
     ///
-    pub (crate) fn input_stream_core_type(&self) -> TypeId {
-        self.input_stream_core_type
+    fn input_stream_core_type(&self) -> Result<TypeId, ConnectionError> {
+        StreamTypeFunctions::input_stream_core_type(self)
+            .ok_or(ConnectionError::UnexpectedConnectionType)
     }
 
     ///
     /// Closes an input stream (an 'Any' that maps to an InputStreamCore of the same type as this stream ID) 
     ///
-    pub (crate) fn close_input(&self, input_stream: &Arc<dyn Send + Sync + Any>) -> Result<Option<Waker>, ConnectionError> {
-        let message_type = self.message_type();
+    fn close_input(&self, input_stream: &Arc<dyn Send + Sync + Any>) -> Result<Option<Waker>, ConnectionError> {
+        let message_type = *self;
 
         if let Some(close_input) = StreamTypeFunctions::close_input(&message_type) {
             // Close the input stream
@@ -542,8 +512,8 @@ impl StreamId {
     /// Given an input stream (an 'Any' that maps to an InputStreamCore of the same type as this stream ID), returns
     /// whether or not it is considered to be idle (being waited upon + has an empty queue)
     ///
-    pub (crate) fn is_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<bool, ConnectionError> {
-        let message_type = self.message_type();
+    fn is_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<bool, ConnectionError> {
+        let message_type = *self;
 
         if let Some(is_idle) = StreamTypeFunctions::is_idle(&message_type) {
             // Determine if the stream is idle
@@ -558,8 +528,8 @@ impl StreamId {
     /// Given an input stream (an 'Any' that maps to an InputStreamCore of the same type as this stream ID), returns
     /// if it can be unblocked when the core would become idle
     ///
-    pub (crate) fn can_be_unblocked(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<bool, ConnectionError> {
-        let message_type = self.message_type();
+    fn can_be_unblocked(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<bool, ConnectionError> {
+        let message_type = *self;
 
         if let Some(can_be_unblocked) = StreamTypeFunctions::can_be_unblocked(&message_type) {
             // Determine if the stream is idle
@@ -573,8 +543,8 @@ impl StreamId {
     ///
     /// Blocks an input stream from being idle until the returned value is dropped
     ///
-    pub (crate) fn not_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<Box<dyn Any + Send>, ConnectionError> {
-        let message_type = self.message_type();
+    fn not_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<Box<dyn Any + Send>, ConnectionError> {
+        let message_type = *self;
 
         if let Some(not_idle) = StreamTypeFunctions::not_idle(&message_type) {
             // Determine if the stream is idle
@@ -592,8 +562,8 @@ impl StreamId {
     /// update they were expecting has failed to resolve. (Eg, when connecting to a stream, if the scene wants to go
     /// idle and the stream is still not connected, then it's not likely to be connected so should error out)
     ///
-    pub (crate) fn unblock(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<(), ConnectionError> {
-        let message_type = self.message_type();
+    fn unblock(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<(), ConnectionError> {
+        let message_type = *self;
 
         if let Some(unblock) = StreamTypeFunctions::unblock(&message_type) {
             // Determine if the stream is idle
@@ -607,8 +577,8 @@ impl StreamId {
     ///
     /// Given an input stream, indicates that's in the 'waiting for idle' state with the specified length of allowed extra waiting messages
     ///
-    pub (crate) fn waiting_for_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>, max_idle_queue_len: usize) -> Result<IdleInputStreamCore, ConnectionError> {
-        let message_type = self.message_type();
+    fn waiting_for_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>, max_idle_queue_len: usize) -> Result<IdleInputStreamCore, ConnectionError> {
+        let message_type = *self;
 
         if let Some(waiting_for_idle) = StreamTypeFunctions::waiting_for_idle(&message_type) {
             // Determine if the stream is idle
@@ -629,8 +599,8 @@ impl StreamId {
     /// (Eg, when writing to a stream, if the stream is disconnected and becomes the only thing blocking the scene from becoming idle
     /// then it won't be connected and we can return 'OutputFailedToConnect')
     ///
-    pub (crate) fn unblock_for_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>, max_idle_queue_len: usize) -> Result<IdleUnblocker, ConnectionError> {
-        let message_type = self.message_type();
+    fn unblock_for_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>, max_idle_queue_len: usize) -> Result<IdleUnblocker, ConnectionError> {
+        let message_type = *self;
 
         if let Some(unblock_for_idle) = StreamTypeFunctions::unblock_for_idle(&message_type) {
             // Future that will complete when the scene can become idle if the current task returns to the idle state
@@ -646,8 +616,8 @@ impl StreamId {
     ///
     /// (Each type should only be initialised once per scene)
     ///
-    pub (crate) fn initialise_in_scene(&self, scene: &Scene) -> Result<(), ConnectionError> {
-        let message_type = self.message_type();
+    fn initialise_in_scene(&self, scene: &Scene) -> Result<(), ConnectionError> {
+        let message_type = *self;
 
         if let Some(initialise) = StreamTypeFunctions::initialise(&message_type) {
             // Determine if the stream is idle
@@ -662,8 +632,8 @@ impl StreamId {
     ///
     /// Returns the stream target for an output sink
     ///
-    pub (crate) fn active_target_for_output_sink(&self, output_sink_core: &Arc<dyn Send + Sync + Any>) -> Result<StreamTarget, ConnectionError> {
-        let message_type = self.message_type();
+    fn active_target_for_output_sink(&self, output_sink_core: &Arc<dyn Send + Sync + Any>) -> Result<StreamTarget, ConnectionError> {
+        let message_type = *self;
 
         if let Some(active_target) = StreamTypeFunctions::active_target(&message_type) {
             (active_target)(output_sink_core)
@@ -676,7 +646,7 @@ impl StreamId {
     ///
     /// Returns the program that an output sink is connected to
     ///
-    pub (crate) fn active_program_for_output_sink(&self, output_sink_core: &Arc<dyn Send + Sync + Any>) -> Option<SubProgramId> {
+    fn active_program_for_output_sink(&self, output_sink_core: &Arc<dyn Send + Sync + Any>) -> Option<SubProgramId> {
         match self.active_target_for_output_sink(output_sink_core) {
             Ok(StreamTarget::Program(program_id))       => Some(program_id),
             Ok(StreamTarget::Filtered(_, program_id))   => Some(program_id),
@@ -687,11 +657,27 @@ impl StreamId {
     ///
     /// Attempts to reconnect an output sink core to a new target within a scene (returning a waker if successful)
     ///
-    pub (crate) fn reconnect_output_sink(&self, scene_core: &Arc<Mutex<SceneCore>>, output_sink_core: &Arc<dyn Send + Sync + Any>, source_program: SubProgramId, new_target: StreamTarget) -> Result<Option<Waker>, ConnectionError> {
-        let message_type = self.message_type();
+    fn reconnect_output_sink(&self, scene_core: &Arc<Mutex<SceneCore>>, output_sink_core: &Arc<dyn Send + Sync + Any>, source_program: SubProgramId, new_target: StreamTarget) -> Result<Option<Waker>, ConnectionError> {
+        let message_type = *self;
 
         if let Some(reconnect_output_sink) = StreamTypeFunctions::reconnect_output_sink(&message_type) {
             (reconnect_output_sink)(scene_core, output_sink_core, source_program, new_target)
+        } else {
+            // Shouldn't happen: the stream type was not registered correctly
+            Err(ConnectionError::UnexpectedConnectionType)
+        }
+    }
+    
+    ///
+    /// Sends the source_stream (BoxStream<'static, TMessageType> as Any) to the specified input core (Arc<Mutex<InputStreamCore<TMessageType>>> as Any)
+    ///
+    /// Returns a future that runs the stream
+    ///
+    fn deliver_stream(&self, source_program_id: SubProgramId, source_stream: Box<dyn Send + Any>, input_core: Arc<dyn Send + Sync + Any>) -> Result<BoxFuture<'static, ()>, ConnectionError> {
+        let message_type = *self;
+
+        if let Some(deliver_stream) = StreamTypeFunctions::deliver_stream(&message_type) {
+            (deliver_stream)(source_program_id, source_stream, input_core)
         } else {
             // Shouldn't happen: the stream type was not registered correctly
             Err(ConnectionError::UnexpectedConnectionType)
@@ -702,8 +688,8 @@ impl StreamId {
     /// Returns the scene control message required to start a guest host subprogram using the postcard encoding for messages 
     ///
     #[cfg(all(feature="postcard", feature="guest_programs"))]
-    pub fn run_host_subprogram_postcard(&self, program_id: SubProgramId, max_input_waiting: usize, actions: Sender<GuestAction>, results: impl 'static + Send + Stream<Item=GuestResult>) -> Result<SceneControl, ConnectionError> {
-        let message_type = self.message_type();
+    fn run_host_subprogram_postcard(&self, program_id: SubProgramId, max_input_waiting: usize, actions: Sender<GuestAction>, results: impl 'static + Send + Stream<Item=GuestResult>) -> Result<SceneControl, ConnectionError> {
+        let message_type = *self;
 
         if let Some(run_host_subprogram_postcard) = StreamTypeFunctions::run_host_subprogram_postcard(&message_type) {
             Ok((run_host_subprogram_postcard)(program_id, max_input_waiting, actions, results.boxed()))
@@ -717,10 +703,10 @@ impl StreamId {
     /// Creates a sink connected to the specified target that deserializes guest messages
     ///
     #[cfg(any(feature="postcard", target_family="wasm"))]
-    pub fn send_guest_messages(&self, target: StreamTarget, context: &SceneContext, serialization_context: impl 'static + SerializationContext) -> Result<Box<dyn 'static + Send + Sink<Vec<u8>, Error=SceneSendError<Vec<u8>>>>, ConnectionError> {
+    fn send_guest_messages(&self, target: StreamTarget, context: &SceneContext, serialization_context: impl 'static + SerializationContext) -> Result<Box<dyn 'static + Send + Sink<Vec<u8>, Error=SceneSendError<Vec<u8>>>>, ConnectionError> {
         let serialization_context = Box::new(serialization_context);
 
-        let message_type = self.message_type();
+        let message_type = *self;
 
         if let Some(send_guest_messages) = StreamTypeFunctions::send_guest_messages(&message_type) {
             (send_guest_messages)(target, context, serialization_context)
@@ -731,69 +717,59 @@ impl StreamId {
     }
 }
 
-mod serialization {
-    use super::*;
+///
+/// Creates the default serializer filters for a scene message
+///
+fn create_default_serializer_filters<TMessage: SceneMessage>() -> Vec<FilterHandle> {
+    use std::iter;
+    use futures::prelude::*;
+    use std::sync::*;
 
-    use serde::*;
+    let filters = iter::empty();
 
-    #[derive(Serialize, Deserialize)]
-    enum SerializedStreamId {
-        /// A known serializable type
-        Serializable { type_name: String, target: Option<SubProgramId> },
+    // Convert to and from JSON messages
+    #[cfg(feature="json")]
+    let filters = {
+        // Create the standard to/from JSON filters
+        let to_json     = serialization_function::<TMessage, SerializedMessage<serde_json::Value>>().unwrap();
+        let from_json   = serialization_function::<SerializedMessage<serde_json::Value>, TMessage>().unwrap();
 
-        /// A Rust type, with the specified type name (note that this name may not be consistent between applications)
-        RustType { type_name: String, target: Option<SubProgramId> },
-    }
+        let to_json = FilterHandle::for_filter(move |input_messages| {
+            let to_json = Arc::clone(&to_json);
 
-    impl Serialize for StreamId {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
-            let serialized = if let Some(serializable_name) = self.serialization_type_name() {
-                SerializedStreamId::Serializable { type_name: serializable_name, target: self.target_program() }
-            } else {
-                SerializedStreamId::RustType { type_name: self.message_type_name(), target: self.target_program() }
-            };
+            input_messages.flat_map(move |msg| stream::iter((*to_json)(msg).ok()))
+        });
 
-            serialized.serialize(serializer)
-        }
-    }
+        let from_json = FilterHandle::for_filter(move |input_messages| {
+            let from_json = Arc::clone(&from_json);
 
-    impl<'de> Deserialize<'de> for StreamId {
-        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            let stream_id = SerializedStreamId::deserialize(deserializer)?;
+            input_messages.flat_map(move |msg| stream::iter((*from_json)(msg).ok()))
+        });
 
-            match stream_id {
-                SerializedStreamId::Serializable { type_name, target } => {
-                    if let Some(stream_id) = StreamId::with_serialization_type(type_name) {
-                        if let Some(target) = target {
-                            Ok(stream_id.for_target(target))
-                        } else {
-                            Ok(stream_id)
-                        }
-                    } else {
-                        // TODO: generate an error
-                        todo!()
-                    }
-                }
+        filters.chain([to_json, from_json])
+    };
 
-                SerializedStreamId::RustType { type_name, target } => {
-                    if let Some(stream_id) = StreamId::with_rust_type(type_name) {
-                        if let Some(target) = target {
-                            Ok(stream_id.for_target(target))
-                        } else {
-                            Ok(stream_id)
-                        }
-                    } else {
-                        // TODO: generate an error
-                        todo!()
-                    }
-                }
-            }
-        }
-    }
+    // Convert to and from postcard messages
+    #[cfg(any(feature="postcard", target_family="wasm"))]
+    let filters = {
+        // Create the standard to/from postcard filters
+        let to_postcard     = serialization_function::<TMessage, SerializedMessage<GuestMessage>>().unwrap();
+        let from_postcard   = serialization_function::<SerializedMessage<GuestMessage>, TMessage>().unwrap();
+
+        let to_postcard = FilterHandle::for_filter(move |input_messages| {
+            let to_postcard = Arc::clone(&to_postcard);
+
+            input_messages.flat_map(move |msg| stream::iter((*to_postcard)(msg).ok()))
+        });
+
+        let from_postcard = FilterHandle::for_filter(move |input_messages| {
+            let from_postcard = Arc::clone(&from_postcard);
+
+            input_messages.flat_map(move |msg| stream::iter((*from_postcard)(msg).ok()))
+        });
+
+        filters.chain([to_postcard, from_postcard])
+    };
+
+    filters.collect()
 }

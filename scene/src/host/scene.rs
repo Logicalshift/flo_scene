@@ -1,26 +1,27 @@
-use crate::host::connect_result::*;
-use crate::host::initialisation_context::*;
 use crate::host::input_stream::*;
 use crate::host::output_sink::*;
-use crate::host::scene_context::*;
 use crate::host::scene_core::*;
-use crate::host::scene_message::*;
-use crate::host::stream_id::*;
-use crate::host::stream_source::*;
-use crate::host::stream_target::*;
-use crate::host::subprogram_id::*;
+use crate::host::scene_context::*;
+use crate::host::stream_type_functions::*;
 use crate::host::error::*;
 use crate::host::programs::*;
 
+use flo_scene_messages::prelude::*;
+
 use futures::prelude::*;
 use futures::channel::oneshot;
-use futures::future::{poll_fn};
 use futures::{pin_mut};
 
+use std::any::*;
+use std::collections::{HashMap, HashSet};
 use std::io::{stdin, stdout, stderr, BufReader};
 use std::panic::{AssertUnwindSafe};
 use std::sync::*;
-use std::collections::{HashSet};
+
+///
+/// Functions to call when a scene message is first encountered in a scene
+///
+pub (super) static FIRST_USE_FUNCTIONS: LazyLock<RwLock<HashMap<TypeId, Arc<dyn Send + Sync + Fn(&Scene) -> ()>>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 
 ///
 /// A scene represents a set of running co-programs, creating a larger self-contained piece of
@@ -74,8 +75,8 @@ impl Scene {
             scene.connect_programs((), *SCENE_CONTROL_PROGRAM, StreamId::with_message_type::<Subscribe<SceneUpdate>>()).unwrap();
             scene.connect_programs((), *SCENE_CONTROL_PROGRAM, StreamId::with_message_type::<Query<SceneUpdate>>()).unwrap();
         }
-        if programs.contains(&*ERROR_PROGRAM)               { scene.add_subprogram(*ERROR_PROGRAM, Error::default_error_program, 100); }
-        if programs.contains(&*LOG_PROGRAM)                 { scene.add_subprogram(*LOG_PROGRAM, Log::default_log_program, 100); }
+        if programs.contains(&*ERROR_PROGRAM)               { scene.add_subprogram(*ERROR_PROGRAM, default_error_program, 100); }
+        if programs.contains(&*LOG_PROGRAM)                 { scene.add_subprogram(*LOG_PROGRAM, default_log_program, 100); }
         if programs.contains(&*OUTSIDE_SCENE_PROGRAM)       { scene.add_subprogram(*OUTSIDE_SCENE_PROGRAM, outside_scene_program, 0); }
 
         if programs.contains(&*STDIN_PROGRAM)               { scene.add_subprogram(*STDIN_PROGRAM, |input, context| text_input_subprogram(BufReader::new(stdin()), input, context), 0); }
@@ -117,7 +118,10 @@ impl Scene {
     {
         let target = target.into();
 
-        SceneCore::initialise_message_type(&self.core, StreamId::with_message_type::<TMessage>());
+        StreamTypeFunctions::add::<TMessage>();
+        if SceneCore::initialise_message_type(&self.core, &StreamId::with_message_type::<TMessage>()).is_err() {
+            panic!("Message type not initialised");
+        }
 
         // Fetch the outside scene program, which is the source for messages on this stream
         let program_id      = *OUTSIDE_SCENE_PROGRAM;
@@ -133,7 +137,7 @@ impl Scene {
             Ok(output_sink)
         } else {
             // Create a new target for this message
-            let (sink_target, waker) = self.core.lock().unwrap().sink_for_target::<TMessage>(&program_id, target)?;
+            let (sink_target, waker) = self.core.lock().unwrap().sink_for_target::<TMessage>(&self.core, &program_id, target)?;
             if let Some(waker) = waker { waker.wake(); }
 
             // Try to attach it to the program (or just read the old version)
@@ -298,9 +302,50 @@ impl Scene {
             Self::resume_panicking(core);
         }
     }
-}
 
-impl SceneInitialisationContext for Scene {
+    ///
+    /// Adds a subprogram to run in this scene
+    ///
+    pub fn add_subprogram<'a, TProgramFn, TInputMessage, TFuture>(&'a self, program_id: SubProgramId, program: TProgramFn, max_input_waiting: usize)
+    where
+        TFuture:        'static + Send + Future<Output=()>,
+        TInputMessage:  'static + SceneMessage,
+        TProgramFn:     'a + Send + FnOnce(InputStream<TInputMessage>, SceneContext) -> TFuture
+    {
+        StreamTypeFunctions::add::<TInputMessage>();
+
+        // Create the context and input stream for the program
+        let input_stream    = InputStream::new(program_id, &self.core, max_input_waiting);
+        let input_core      = input_stream.core();
+
+        // Create the future that will be used to run the future
+        let (send_context, recv_context) = oneshot::channel::<(TFuture, SceneContext)>();
+        let run_program = async move {
+            if let Ok((program, scene_context)) = recv_context.await {
+                // Start the program running
+                pin_mut!(program);
+
+                // Poll the program with the scene context set
+                future::poll_fn(|context| {
+                    use futures::task::{Poll};
+                    match with_scene_context(&scene_context, AssertUnwindSafe(|| program.as_mut().poll(context))) {
+                        Ok(result)  => result,
+                        Err(())     => Poll::Pending
+                    }
+                }).await;
+            }
+        };
+
+        // Start the program running
+        let subprogram = SceneCore::start_subprogram(&self.core, program_id, run_program, input_core);
+
+        // Call the start function to create the future, and pass it into the program that was started
+        let context = SceneContext::new(&self.core, &subprogram);
+        let program = with_scene_context(&context, AssertUnwindSafe(|| program(input_stream, context.clone())));
+
+        if let Ok(program) = program { send_context.send((program, context)).ok(); }
+    }
+
     ///
     /// Connects the output `stream` of the `source` program to the input of `target`
     ///
@@ -338,7 +383,7 @@ impl SceneInitialisationContext for Scene {
     /// #   let subprogram      = SubProgramId::new();
     /// #   let source_program  = SubProgramId::new();
     /// #   let other_program   = SubProgramId::new();
-    /// #   let example_filter  = FilterHandle::for_filter(|input_stream: InputStream<FilteredMessage>| input_stream.map(|_| ExampleMessage::Test));
+    /// #   let example_filter  = FilterHandle::for_filter(|input_stream: BoxSceneStream<FilteredMessage>| input_stream.map(|_| ExampleMessage::Test));
     /// #
     /// // Connect all the 'ExampleMessage' streams to one program
     /// scene.connect_programs((), &subprogram, StreamId::with_message_type::<ExampleMessage>());
@@ -360,7 +405,7 @@ impl SceneInitialisationContext for Scene {
     /// scene.connect_programs(&example_filter, (), StreamId::with_message_type::<FilteredMessage>().for_target(&subprogram));
     /// ```
     ///
-    fn connect_programs(&self, source: impl Into<StreamSource>, target: impl Into<StreamTarget>, stream: impl Into<StreamId>) -> Result<ConnectionResult, ConnectionError> {
+    pub fn connect_programs(&self, source: impl Into<StreamSource>, target: impl Into<StreamTarget>, stream: impl Into<StreamId>) -> Result<ConnectionResult, ConnectionError> {
         // Convert the source & target, then pass the request on to the core
         let source = source.into();
         let target = target.into();
@@ -370,43 +415,12 @@ impl SceneInitialisationContext for Scene {
     }
 
     ///
-    /// Adds a subprogram to run in this scene
+    /// Adds a function that's called the first time a message of a particular type is encountered in a scene
     ///
-    fn add_subprogram<'a, TProgramFn, TInputMessage, TFuture>(&'a self, program_id: SubProgramId, program: TProgramFn, max_input_waiting: usize)
-    where
-        TFuture:        'static + Send + Future<Output=()>,
-        TInputMessage:  'static + SceneMessage,
-        TProgramFn:     'a + Send + FnOnce(InputStream<TInputMessage>, SceneContext) -> TFuture,
+    pub fn on_first_use<TMessageType>(&self, on_first_use: impl 'static + Send + Sync + Fn(&Scene) -> ()) 
+    where 
+        TMessageType: 'static + SceneMessage,
     {
-        // Create the context and input stream for the program
-        let input_stream    = InputStream::new(program_id, &self.core, max_input_waiting);
-        let input_core      = input_stream.core();
-
-        // Create the future that will be used to run the future
-        let (send_context, recv_context) = oneshot::channel::<(TFuture, SceneContext)>();
-        let run_program = async move {
-            if let Ok((program, scene_context)) = recv_context.await {
-                // Start the program running
-                pin_mut!(program);
-
-                // Poll the program with the scene context set
-                poll_fn(|context| {
-                    use futures::task::{Poll};
-                    match with_scene_context(&scene_context, AssertUnwindSafe(|| program.as_mut().poll(context))) {
-                        Ok(result)  => result,
-                        Err(())     => Poll::Pending
-                    }
-                }).await;
-            }
-        };
-
-        // Start the program running
-        let subprogram = SceneCore::start_subprogram(&self.core, program_id, run_program, input_core);
-
-        // Call the start function to create the future, and pass it into the program that was started
-        let context = SceneContext::new(&self.core, &subprogram);
-        let program = with_scene_context(&context, AssertUnwindSafe(|| program(input_stream, context.clone())));
-
-        if let Ok(program) = program { send_context.send((program, context)).ok(); }
+        FIRST_USE_FUNCTIONS.write().unwrap().insert(TypeId::of::<TMessageType>(), Arc::new(on_first_use));
     }
 }

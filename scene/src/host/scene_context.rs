@@ -1,16 +1,13 @@
 use crate::host::command_trait::*;
 use crate::host::error::*;
-use crate::host::filter::*;
 use crate::host::input_stream::*;
 use crate::host::output_sink::*;
-use crate::host::programs::*;
 use crate::host::process_core::*;
 use crate::host::scene_core::*;
-use crate::host::scene_message::*;
-use crate::host::stream_id::*;
-use crate::host::stream_target::*;
+use crate::host::stream_type_functions::*;
 use crate::host::subprogram_core::*;
-use crate::host::subprogram_id::*;
+
+use flo_scene_messages::prelude::*;
 
 use futures::prelude::*;
 use futures::channel::oneshot;
@@ -72,14 +69,20 @@ impl SceneContext {
     {
         use std::mem;
 
+        StreamTypeFunctions::add::<TMessageType>();
+
         if let (Some(scene_core), Some(program_core)) = (self.scene_core.upgrade(), self.program_core.upgrade()) {
+            if SceneCore::initialise_message_type(&scene_core, &StreamId::with_message_type::<TMessageType>()).is_err() {
+                panic!("Message type not initialised");
+            }
+
             // Convert the target to a stream ID. If we need to create the sink target, we can create it in 'wait' or 'discard' mode
             let target      = target.into();
             let stream_id   = match &target {
                 StreamTarget::None                      => StreamId::with_message_type::<TMessageType>(),
                 StreamTarget::Any                       => StreamId::with_message_type::<TMessageType>(),
                 StreamTarget::Program(prog_id)          => StreamId::with_message_type::<TMessageType>().for_target(*prog_id),
-                StreamTarget::Filtered(filter, prog_id) => filter.target_stream_id(*prog_id)?,
+                StreamTarget::Filtered(filter, prog_id) => filter.target_stream_id().for_target(*prog_id),
             };
 
             // Try to re-use an existing target
@@ -94,12 +97,10 @@ impl SceneContext {
 
                 Ok(sink)
             } else {
-                SceneCore::initialise_message_type(&scene_core, StreamId::with_message_type::<TMessageType>());
-
                 let new_or_old_target = {
                     // Fetch the target from the core (possibly creating a new one)
                     let mut core            = scene_core.lock().unwrap();
-                    let (new_target, waker) = core.sink_for_target(&program_id, target)?;
+                    let (new_target, waker) = core.sink_for_target(&scene_core, &program_id, target)?;
 
                     // The scene core could provide a sink target for this stream, which we'll set in the program core
                     // Locking both so the scene's target can't change before we're done
@@ -185,7 +186,11 @@ impl SceneContext {
         TCommand:       'static + Command,
         TInputStream:   'static + Send + Stream<Item=TCommand::Input>,
     {
+        StreamTypeFunctions::add::<TCommand::Input>();
+
         if let (Some(scene_core), Some(program_core)) = (self.scene_core.upgrade(), self.program_core.upgrade()) {
+            SceneCore::initialise_message_type(&scene_core, &StreamId::with_message_type::<TCommand::Input>()).ok();
+
             // Get the ID for this task
             let our_program_id  = program_core.lock().unwrap().id;
             let task_program_id = program_core.lock().unwrap().new_task_id();
@@ -289,8 +294,13 @@ impl SceneContext {
         TQueryTarget:   Into<StreamTarget>,
     {
         // TODO: this is very similar to spawn_command, might be more easy to maintain if some common core is extracted from both messages (the different handling of the input stream makes it tricky to find something natural, though)
+        StreamTypeFunctions::add::<TCommand::Input>();
+        StreamTypeFunctions::add::<TQueryRequest>();
 
         if let (Some(scene_core), Some(program_core)) = (self.scene_core.upgrade(), self.program_core.upgrade()) {
+            SceneCore::initialise_message_type(&scene_core, &StreamId::with_message_type::<TCommand::Input>()).ok();
+            SceneCore::initialise_message_type(&scene_core, &StreamId::with_message_type::<TQueryRequest>()).ok();
+
             // Get the ID for this task
             let our_program_id  = program_core.lock().unwrap().id;
             let task_program_id = program_core.lock().unwrap().new_task_id();
@@ -427,7 +437,7 @@ impl SceneContext {
             let input_stream_core = if let Some(input_stream_core) = input_stream_core { input_stream_core } else { return; };
 
             // Say we're waiting for idle (so input can accrue without blocking the idle message)
-            let we_are_waiting = stream_id.waiting_for_idle(&input_stream_core, max_idle_queue_len);
+            let we_are_waiting = stream_id.message_type().waiting_for_idle(&input_stream_core, max_idle_queue_len);
 
             if let Ok(we_are_waiting) = we_are_waiting {
                 // Wait for the scene to become idle
@@ -480,7 +490,7 @@ impl SceneContext {
 
             if let Some(input_stream_core) = input_stream_core {
                 // Say we're waiting for idle (so input can accrue without blocking the idle message)
-                let unblock = stream_id.unblock_for_idle(&input_stream_core, max_idle_queue_len);
+                let unblock = stream_id.message_type().unblock_for_idle(&input_stream_core, max_idle_queue_len);
 
                 // Trigger a check immediately
                 SceneCore::check_if_idle(&scene_core);
@@ -575,7 +585,7 @@ impl SceneContext {
             (program_core.input_stream_id.clone(), *program_core.program_id()) 
         };
         let Some(input_stream_core) = scene_core.lock().unwrap().get_input_stream_core(program_id) else { return };
-        let mut not_idle            = Some(stream_id.not_idle(&input_stream_core));
+        let mut not_idle            = Some(stream_id.message_type().not_idle(&input_stream_core));
 
         let (process_handle, waker) = {
             // The background process handle is used to clear the future from the scene core when we're done

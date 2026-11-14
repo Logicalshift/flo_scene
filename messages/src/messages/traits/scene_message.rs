@@ -1,9 +1,10 @@
-use crate::host::error::*;
-use crate::host::filter::*;
-use crate::host::initialisation_context::*;
-use crate::host::serialization::*;
-use crate::host::serialization_context::*;
-use crate::host::stream_target::*;
+use crate::errors::*;
+use crate::messages::stream_target::*;
+use super::initialisation_context::*;
+use super::serialization_context::*;
+
+#[cfg(not(feature="use-std"))]
+pub use crate::no_std::*;
 
 use serde::*;
 
@@ -13,13 +14,16 @@ use serde_json;
 #[cfg(feature="postcard")]
 use postcard;
 
+use alloc::borrow::*;
+use core::any;
+
 ///
 /// Trait implemented by messages that can be sent via a scene
 ///
 /// A basic message type can be declared like this:
 ///
 /// ```
-/// # use flo_scene::*;
+/// # use flo_scene_messages::prelude::*;
 /// # use serde::*;
 /// #[derive(Serialize, Deserialize)]
 /// struct ExampleMessage { some_value: i64 };
@@ -37,7 +41,7 @@ use postcard;
 /// An implementation like the following can be used for non-serializable messages:
 ///
 /// ```
-/// # use flo_scene::*;
+/// # use flo_scene_messages::prelude::*;
 /// use serde::*;
 /// use serde::de::{Error as DeError};
 /// use serde::ser::{Error as SeError};
@@ -71,7 +75,7 @@ use postcard;
 /// or deserialization. This can look like this:
 ///
 /// ```
-/// # use flo_scene::*;
+/// # use flo_scene_messages::prelude::*;
 /// use serde::*;
 /// # 
 /// # struct ExampleMessage { real_number: usize }
@@ -110,6 +114,14 @@ pub trait SceneMessage :
     for<'a> Deserialize<'a> + 
 {
     ///
+    /// Called when this message type is first encountered in a scene. The InitialisationContext can be used to retrieve
+    /// initialisers for setting up this type in the scene.
+    ///
+    fn initialise(context: &mut impl InitialisationContext) {
+        let _ = context;
+    }
+
+    ///
     /// The default target for this message type
     ///
     /// This is `StreamTarget::Any` by default, so streams will wait to be connected. This can be set to `StreamTarget::None`
@@ -121,12 +133,6 @@ pub trait SceneMessage :
     /// commonly encountered when using dependency injection to link together a large program.
     ///
     fn default_target() -> StreamTarget { StreamTarget::Any }
-
-    ///
-    /// Sets up this message type in a scene. This can be an opportunity to set up default filters and connections for a
-    /// particular message type. This is called the first time that a message is referenced in a scene.
-    ///
-    fn initialise(init_context: &impl SceneInitialisationContext) { let _ = init_context; }
 
     ///
     /// True if input streams for this message type should allow thread stealing by default
@@ -155,7 +161,7 @@ pub trait SceneMessage :
     /// but this does not have a guaranteed format between Rust versions and may not be unique, so it's strongly recommended 
     /// to override this function to return a specific value.
     ///
-    fn message_type_name() -> String { std::any::type_name::<Self>().into() }
+    fn message_type_name() -> String { any::type_name::<Self>().into() }
 
     ///
     /// With the 'json' feature turned on, converts this message to JSON format
@@ -186,7 +192,7 @@ pub trait SceneMessage :
     #[inline]
     fn to_guest_message(self, context: &impl SerializationContext) -> Result<Vec<u8>, SceneSendError<Self>> {
         let _ = context;
-        postcard::to_stdvec(&self)
+        postcard::to_allocvec(&self)
             .map_err(move |postcard_error| SceneSendError::CannotSerialize(self, format!("{:?}", postcard_error)))
     }
 
@@ -202,59 +208,19 @@ pub trait SceneMessage :
     }
 }
 
-///
-/// Creates the default serializer filters for a scene message
-///
-pub fn create_default_serializer_filters<TMessage: SceneMessage>() -> Vec<FilterHandle> {
-    use std::iter;
-    use futures::prelude::*;
-    use std::sync::*;
-
-    let filters = iter::empty();
-
-    // Convert to and from JSON messages
-    #[cfg(feature="json")]
-    let filters = {
-        // Create the standard to/from JSON filters
-        let to_json     = serialization_function::<TMessage, SerializedMessage<serde_json::Value>>().unwrap();
-        let from_json   = serialization_function::<SerializedMessage<serde_json::Value>, TMessage>().unwrap();
-
-        let to_json = FilterHandle::for_filter(move |input_messages| {
-            let to_json = Arc::clone(&to_json);
-
-            input_messages.flat_map(move |msg| stream::iter((*to_json)(msg).ok()))
-        });
-
-        let from_json = FilterHandle::for_filter(move |input_messages| {
-            let from_json = Arc::clone(&from_json);
-
-            input_messages.flat_map(move |msg| stream::iter((*from_json)(msg).ok()))
-        });
-
-        filters.chain([to_json, from_json])
-    };
-
-    // Convert to and from postcard messages
-    #[cfg(any(feature="postcard", target_family="wasm"))]
-    let filters = {
-        // Create the standard to/from postcard filters
-        let to_postcard     = serialization_function::<TMessage, SerializedMessage<GuestMessage>>().unwrap();
-        let from_postcard   = serialization_function::<SerializedMessage<GuestMessage>, TMessage>().unwrap();
-
-        let to_postcard = FilterHandle::for_filter(move |input_messages| {
-            let to_postcard = Arc::clone(&to_postcard);
-
-            input_messages.flat_map(move |msg| stream::iter((*to_postcard)(msg).ok()))
-        });
-
-        let from_postcard = FilterHandle::for_filter(move |input_messages| {
-            let from_postcard = Arc::clone(&from_postcard);
-
-            input_messages.flat_map(move |msg| stream::iter((*from_postcard)(msg).ok()))
-        });
-
-        filters.chain([to_postcard, from_postcard])
-    };
-
-    filters.collect()
-}
+impl SceneMessage for ()                { fn message_type_name() -> String { "()".into() } }
+impl SceneMessage for String            { fn message_type_name() -> String { "String".into() } }
+impl SceneMessage for Cow<'static, str> { fn message_type_name() -> String { "Cow::str".into() } }
+impl SceneMessage for char              { fn message_type_name() -> String { "char".into() } }
+impl SceneMessage for usize             { fn message_type_name() -> String { "usize".into() } }
+impl SceneMessage for isize             { fn message_type_name() -> String { "isize".into() } }
+impl SceneMessage for i8                { fn message_type_name() -> String { "i8".into() } }
+impl SceneMessage for u8                { fn message_type_name() -> String { "u8".into() } }
+impl SceneMessage for i16               { fn message_type_name() -> String { "i16".into() } }
+impl SceneMessage for u16               { fn message_type_name() -> String { "u16".into() } }
+impl SceneMessage for i32               { fn message_type_name() -> String { "i32".into() } }
+impl SceneMessage for u32               { fn message_type_name() -> String { "u32".into() } }
+impl SceneMessage for i64               { fn message_type_name() -> String { "i64".into() } }
+impl SceneMessage for u64               { fn message_type_name() -> String { "u64".into() } }
+impl SceneMessage for i128              { fn message_type_name() -> String { "i128".into() } }
+impl SceneMessage for u128              { fn message_type_name() -> String { "u128".into() } }

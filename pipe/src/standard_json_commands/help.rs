@@ -3,6 +3,7 @@ use crate::commands::*;
 use flo_scene::*;
 use flo_scene::commands::*;
 use flo_scene::programs::*;
+use flo_scene::messages::*;
 
 use futures::prelude::*;
 use serde::*;
@@ -14,7 +15,7 @@ use std::collections::{HashSet, HashMap};
 
 /// Filter that maps the 'HelpQueryTopic' message to a CommandHelp
 static HELP_QUERY_FILTER: Lazy<FilterHandle> = Lazy::new(|| 
-    FilterHandle::for_filter(|stream: InputStream<HelpQueryTopic>| 
+    FilterHandle::for_filter(|stream: BoxSceneStream<HelpQueryTopic>| 
         stream.map(|HelpQueryTopic(target, topic): HelpQueryTopic| CommandHelp::Query(target, topic))));
 
 static DEFAULT_MSG: &'static [u8] = include_bytes!("help-intro.md");
@@ -132,7 +133,7 @@ impl SceneMessage for CommandHelp {
         StreamTarget::Program(SubProgramId::called("flo_scene_pipe::CommandHelp"))
     }
 
-    fn initialise(scene: &impl SceneInitialisationContext) {
+    fn initialise(scene: &mut impl InitialisationContext) {
         // Default behaviour for the CommandHelp subprogram
         scene.add_subprogram(SubProgramId::called(
             "flo_scene_pipe::CommandHelp"), 
@@ -223,7 +224,7 @@ impl SceneMessage for HelpQueryTopic {
         StreamTarget::Program(SubProgramId::called("flo_scene_pipe::CommandHelp"))
     }
 
-    fn initialise(scene: &impl SceneInitialisationContext) {
+    fn initialise(scene: &mut impl InitialisationContext) {
         // Convert help queries to CommandHelp requests
         scene.connect_programs(&*HELP_QUERY_FILTER, (), StreamId::with_message_type::<HelpQueryTopic>()).unwrap();
     }

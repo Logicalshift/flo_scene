@@ -1,10 +1,4 @@
-use crate::host::error::*;
-use crate::host::filter::*;
-use crate::host::initialisation_context::*;
-use crate::host::scene_message::*;
-use crate::host::serialization::*;
-use crate::host::serialization_context::*;
-use crate::host::stream_target::*;
+use crate::prelude::*;
 
 use futures::prelude::*;
 use futures::stream;
@@ -62,9 +56,9 @@ impl<TResponseData: Send + Unpin + SceneMessage> SceneMessage for Query<TRespons
     #[inline]
     fn message_type_name() -> String { format!("query::{}", TResponseData::message_type_name()) }
 
-    fn initialise(_: &impl SceneInitialisationContext) {
+    fn initialise(scene: &mut impl InitialisationContext) {
         #[cfg(feature="json")]
-        install_serializable_type(|msg: TResponseData| msg.to_json(), |json| TResponseData::from_json(json)).unwrap();
+        scene.install_serializable_type(|msg: TResponseData| msg.to_json(), |json| TResponseData::from_json(json)).unwrap();
     }
 }
 
@@ -75,7 +69,7 @@ struct SerializedQueryResponse(SerializationId);
 impl<TResponseData: 'static + Send + SceneMessage> SceneMessage for QueryResponse<TResponseData> {
     fn serializable() -> bool { false }
 
-    fn initialise(scene: &impl SceneInitialisationContext) {
+    fn initialise(scene: &mut impl InitialisationContext) {
         use std::iter;
 
         let filters = iter::empty::<FilterHandle>();
@@ -84,11 +78,11 @@ impl<TResponseData: 'static + Send + SceneMessage> SceneMessage for QueryRespons
         #[cfg(feature="json")]
         let filters = {
             // Ensure that TResponseData has serializers set up
-            install_serializable_type(|msg: TResponseData| msg.to_json(), |json| TResponseData::from_json(json)).unwrap();
+            scene.install_serializable_type(|msg: TResponseData| msg.to_json(), |json| TResponseData::from_json(json)).unwrap();
 
             // Types for serializing and deserializing the response data
-            let to_json     = serialization_function::<TResponseData, SerializedMessage<serde_json::Value>>().unwrap();
-            let from_json   = serialization_function::<SerializedMessage<serde_json::Value>, TResponseData>().unwrap();
+            let to_json     = scene.serialization_function::<TResponseData, SerializedMessage<serde_json::Value>>().unwrap();
+            let from_json   = scene.serialization_function::<SerializedMessage<serde_json::Value>, TResponseData>().unwrap();
 
             // Filter to convert the response data to JSON format
             let to_json = FilterHandle::for_filter(move |input_messages| {
@@ -116,7 +110,7 @@ impl<TResponseData: 'static + Send + SceneMessage> SceneMessage for QueryRespons
         };
 
         filters.for_each(|filter| {
-            scene.connect_programs(&filter, (), filter.source_stream_id_any().unwrap()).ok();
+            scene.connect_programs(&filter, (), filter.source_stream_id()).ok();
         });
     }
 

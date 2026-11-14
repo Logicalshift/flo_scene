@@ -1,20 +1,14 @@
 use crate::host::error::*;
-use crate::host::filter::*;
 use crate::host::scene::*;
 use crate::host::scene_context::*;
-use crate::host::scene_message::*;
-use crate::host::stream_target::*;
-use crate::host::stream_id::*;
-use crate::host::subprogram_id::*;
-use crate::host::programs::*;
+
+use flo_scene_messages::prelude::*;
 
 use futures::prelude::*;
 use futures::stream;
 
 use once_cell::sync::{Lazy};
 use serde::*;
-use serde::ser::{Error as SeError};
-use serde::de::{Error as DeError};
 
 use std::any::*;
 use std::collections::{HashMap};
@@ -42,49 +36,6 @@ static TYPED_SERIALIZERS: Lazy<RwLock<HashMap<(TypeId, TypeId), Arc<dyn Send + S
 
 /// Stores the filters we've already created so we don't create extr
 static FILTERS_FOR_TYPE: Lazy<Mutex<HashMap<(TypeId, TypeId), Vec<FilterHandle>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
-
-///
-/// Bytes in the guest message serialized format (this is Postcard in v0.2)
-///
-#[cfg(any(feature="postcard", target_family="wasm"))]
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct GuestMessage(pub Vec<u8>);
-
-///
-/// A message created by serializing another message
-///
-/// The type ID here can be used if it's necessary to deserialize the message again or determine the original type that was serialized.
-///
-#[derive(Debug, PartialEq)]
-pub struct SerializedMessage<TSerializedType>(pub TSerializedType, pub TypeId);
-
-impl<TSerializedType> SceneMessage for SerializedMessage<TSerializedType> 
-where
-    TSerializedType: 'static + Send + Unpin,
-{
-    fn serializable() -> bool { false }
-
-    #[inline]
-    fn message_type_name() -> String { format!("flo_scene::SerializedMessage<{}>", std::any::type_name::<TSerializedType>()) }
-}
-
-impl<TSerializedType> Serialize for SerializedMessage<TSerializedType> {
-    fn serialize<S>(&self, _: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer 
-    {
-        Err(S::Error::custom("SerializedMessage cannot be serialized"))
-    }
-}
-
-impl<'a, TSerializedType> Deserialize<'a> for SerializedMessage<TSerializedType> {
-    fn deserialize<D>(_: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'a> 
-    {
-        Err(D::Error::custom("SerializedMessage cannot be serialized"))
-    }
-}
 
 ///
 /// Creates the data structures needed to serialize a particular type
@@ -381,28 +332,5 @@ impl<'a, TSerializer> Deref for SceneWithSerializer<'a, TSerializer> {
 
     fn deref(&self) -> &Self::Target {
         self.0
-    }
-}
-
-impl StreamId {
-    ///
-    /// If this stream can be serialized, then this is the serialization type name that can be used to specify it
-    ///
-    pub fn serialization_type_name(&self) -> Option<String> {
-        (*SERIALIZABLE_MESSAGE_TYPE_NAMES).read().unwrap().get(&self.message_type()).cloned()
-    }
-
-    ///
-    /// Changes a serialization name into a stream ID
-    ///
-    pub fn with_serialization_type(type_name: impl Into<String>) -> Option<Self> {
-        (*STREAM_ID_FOR_SERIALIZABLE_TYPE).read().unwrap().get(&type_name.into()).cloned()
-    }
-
-    ///
-    /// Changes a serialization name into a stream ID
-    ///
-    pub fn with_rust_type(type_name: impl Into<String>) -> Option<Self> {
-        (*STREAM_ID_FOR_RUST_TYPE).read().unwrap().get(&type_name.into()).cloned()
     }
 }

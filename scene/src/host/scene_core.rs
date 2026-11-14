@@ -1,19 +1,14 @@
-use crate::host::connect_result::*;
 use crate::host::connectome::*;
-use crate::host::error::*;
-use crate::host::filter::*;
 use crate::host::output_sink::*;
 use crate::host::input_stream::*;
 use crate::host::process_core::*;
-use crate::host::programs::*;
 use crate::host::scene::*;
-use crate::host::scene_message::*;
-use crate::host::stream_id::*;
-use crate::host::stream_source::*;
-use crate::host::stream_target::*;
+use crate::host::single_source_stream::*;
+use crate::host::stream_type_functions::*;
 use crate::host::subprogram_core::*;
-use crate::host::subprogram_id::*;
 use crate::host::thread_stealer::*;
+
+use flo_scene_messages::prelude::*;
 
 use futures::prelude::*;
 use futures::future::{poll_fn};
@@ -52,6 +47,9 @@ enum SceneProcessState {
 pub (crate) struct SceneCore {
     /// The sub-programs that are active in this scene
     sub_programs: Vec<Option<Arc<Mutex<SubProgramCore>>>>,
+
+    /// Connections that have been requested before the type was set up (we have to set these up when initialising the type to ensure that the ordering is correct)
+    deferred_connections: HashMap<TypeId, Vec<(StreamSource, StreamTarget, StreamId)>>,
 
     /// The message types where the 'initialise' routine has been called
     initialised_message_types: HashSet<TypeId>,
@@ -110,6 +108,7 @@ impl SceneCore {
         SceneCore {
             sub_programs:               vec![],
             sub_program_inputs:         vec![],
+            deferred_connections:       HashMap::new(),
             initialised_message_types:  HashSet::new(),
             next_subprogram:            0,
             processes:                  vec![],
@@ -129,10 +128,48 @@ impl SceneCore {
     }
 
     ///
+    /// Sets the default route for a message
+    ///
+    fn set_up_default_route(scene_core: &Arc<Mutex<SceneCore>>, message_type: &StreamId) {
+        let mut core = scene_core.lock().unwrap();
+
+        // Create the default connection for this message type in the connectome
+        let default_target = message_type.default_target().clone();
+
+        match default_target {
+            StreamTarget::Any => { drop(core); /* No connection to set up */ }
+
+            StreamTarget::Filtered(filter, target_program) => {
+                let source_stream = filter.source_stream_id();
+                let target_stream = filter.target_stream_id();
+
+                // Connect the filter
+                core.connectome.connect(&().into(), &StreamTarget::Filtered(filter, target_program), message_type.clone()).ok();
+                drop(core);
+
+                // Initialise the filter message types if there are any
+                Self::initialise_message_type(scene_core, &source_stream).ok();
+                Self::initialise_message_type(scene_core, &target_stream).ok();
+            }
+
+            other => { 
+                core.connectome.connect(&().into(), &other, message_type.clone()).ok();
+                drop(core);
+            }
+        }
+    }
+
+    ///
     /// If a message type has not been initialised in a core, calls the initialisation function
     ///
     #[inline]
-    pub (crate) fn initialise_message_type(core: &Arc<Mutex<SceneCore>>, message_type: StreamId) {
+    pub (crate) fn initialise_message_type(core: &Arc<Mutex<SceneCore>>, message_type: &StreamId) -> Result<(), ()> {
+        // Do not fully initialise the message type for types that have not been registered yet
+        if !StreamTypeFunctions::contains(&message_type.message_type()) {
+            // Don't initialise messages until their type functions are ready to use
+            return Err(());
+        }
+
         // If the message type is not yet initialised, mark it as such and then call the initialisation function
         // TODO: if there are multiple threads dealing with the scene, the message type might be used 'uninitialised' for a brief while on other threads
         let type_id             = message_type.message_type();
@@ -151,34 +188,50 @@ impl SceneCore {
         };
 
         if needs_initialising {
+            // Set up the default route if it's not already set
+            Self::set_up_default_route(core, &message_type);
+
             // Create a fake scene object for the 'initialise' routine (same core)
             let fake_scene = Scene::with_core(core);
 
-            // Create the default connection for this message type in the connectome
-            let default_target = message_type.default_target();
+            // Initialise the message type
+            message_type.message_type().initialise_in_scene(&fake_scene).ok();
 
-            match default_target {
-                StreamTarget::Any => { /* No connection to set up */ }
+            // Create any deferred connections that were added before we saw anything that uses the underlying type
+            let mut core_locked = core.lock().unwrap();
 
-                StreamTarget::Filtered(filter_handle, program) => {
-                    let source_type = filter_handle.source_stream_id_any();
-                    let target_type = filter_handle.target_stream_id_any();
+            if let Some(deferred_connections) = core_locked.deferred_connections.remove(&message_type.message_type()) {
+                let mut invalidated = HashSet::new();
 
-                    // Initialise the filter types (target type will often be the same as our type, but we've marked it initialised so we won't init it again)
-                    if let Ok(source_type) = source_type { Self::initialise_message_type(core, source_type); }
-                    if let Ok(target_type) = target_type { Self::initialise_message_type(core, target_type); }
-
-                    core.lock().unwrap().connectome.connect(&().into(), &StreamTarget::Filtered(filter_handle, program), message_type.clone()).ok();
+                for (source, target, stream) in deferred_connections {
+                    if let Ok(new_invalidated) = core_locked.connectome.connect(&source, &target, stream) {
+                        invalidated.extend(new_invalidated)
+                    }
                 }
 
-                other => { 
-                    core.lock().unwrap().connectome.connect(&().into(), &other, message_type.clone()).ok();
+                drop(core_locked);
+
+                let message_types = invalidated.iter().map(|(_, stream_id)| stream_id.message_type()).collect::<HashSet<_>>();
+
+                // Reconnect the invalidated streams
+                Self::reconnect_invalidated_streams(core, invalidated);
+
+                // Reconnect all subprograms with an affected output sink
+                let subprograms = core.lock().unwrap().sub_programs.iter().flatten().cloned().collect::<Vec<_>>();
+                for subprogram in subprograms {
+                    let affected_streams = subprogram.lock().unwrap().output_streams()
+                        .filter(|(output_stream, _)| message_types.contains(&output_stream.message_type()))
+                        .map(|(output_stream, _)| output_stream.clone())
+                        .collect::<Vec<_>>();
+
+                    affected_streams.into_iter().for_each(|stream_id| {
+                        SubProgramCore::reconnect_disconnected_outputs(&subprogram, core, &stream_id);
+                    });
                 }
             }
-
-            // Initialise the message type
-            message_type.initialise_in_scene(&fake_scene).ok();
         }
+
+        Ok(())
     }
 
     ///
@@ -190,7 +243,10 @@ impl SceneCore {
     {
         use std::mem;
 
-        Self::initialise_message_type(scene_core, StreamId::with_message_type::<TMessage>());
+        StreamTypeFunctions::add::<TMessage>();
+        if Self::initialise_message_type(scene_core, &StreamId::with_message_type::<TMessage>()).is_err() {
+            panic!("Could not initialise message type for program (types not registered)");
+        }
 
         let (subprogram, waker, invalidated_streams) = {
             let start_core      = Arc::downgrade(scene_core);
@@ -344,7 +400,7 @@ impl SceneCore {
     ///
     pub (crate) fn get_target_input(&mut self, target: &SubProgramId, stream_id: &StreamId) -> Result<Arc<dyn Send + Sync + Any>, ConnectionError> {
         // Fetch the sub-program handle (or return an error if it doesn't exist)
-        let expected_message_type   = stream_id.input_stream_core_type();
+        let expected_message_type   = stream_id.message_type().input_stream_core_type()?;
         let handle                  = *self.program_indexes.get(target).ok_or(ConnectionError::TargetNotInScene)?;
 
         // The message type must match the expected type
@@ -387,28 +443,33 @@ impl SceneCore {
     /// Ensures that the source and target of a filter are initialised
     ///
     fn initialise_filter(core: &Arc<Mutex<SceneCore>>, filter_handle: FilterHandle) {
-        if let Ok(source_stream) = filter_handle.source_stream_id_any() {
-            Self::initialise_message_type(core, source_stream);
-        }
-
-        if let Ok(target_stream) = filter_handle.target_stream_id_any() {
-            Self::initialise_message_type(core, target_stream);
-        }
+        Self::initialise_message_type(core, &filter_handle.source_stream_id()).ok();
+        Self::initialise_message_type(core, &filter_handle.target_stream_id()).ok();
     }
 
     ///
     /// Adds or updates a program connection in this core
     ///
     pub (crate) fn connect_programs(core: &Arc<Mutex<SceneCore>>, source: StreamSource, target: StreamTarget, stream_id: StreamId) -> Result<ConnectionResult, ConnectionError> {
-        // Make sure the target stream ID type  is initialised
-        Self::initialise_message_type(core, stream_id.clone());
-
         if let StreamSource::Filtered(filter) = &source {
             Self::initialise_filter(core, filter.clone());
         }
 
         if let StreamTarget::Filtered(filter, _) = &target {
             Self::initialise_filter(core, filter.clone());
+        }
+
+        if Self::initialise_message_type(core, &stream_id).is_err() {
+            // Connect the message when the message type is fully initialised
+            let mut core_locked = core.lock().unwrap();
+
+            if !core_locked.initialised_message_types.contains(&stream_id.message_type()) {
+                // Message still not initialised: add to the deferred connections
+                core_locked.deferred_connections
+                    .entry(stream_id.message_type())
+                    .or_insert_with(|| vec![])
+                    .push((source.clone(), target.clone(), stream_id.clone()));
+            }
         }
 
         // Call the connectome to perform the connection
@@ -442,12 +503,12 @@ impl SceneCore {
     ///
     /// Invalidate and reconnect any streams affected by invalidation
     ///
-    fn reconnect_invalidated_streams(scene_core: &Arc<Mutex<SceneCore>>, invalidated: InvalidatedStreams) {
+    fn reconnect_invalidated_streams(scene_core: &Arc<Mutex<SceneCore>>, invalidated: impl IntoIterator<Item=(SubProgramId, StreamId)>) {
         // Connect any disconnected sinks in the affected programs/streams
         let mut scene_updates   = vec![];
 
-        for (source_program, stream) in invalidated.iter() {
-            let Some(program)       = scene_core.lock().unwrap().get_sub_program(*source_program) else { continue };
+        for (source_program, stream) in invalidated.into_iter() {
+            let Some(program)       = scene_core.lock().unwrap().get_sub_program(source_program) else { continue };
 
             // Copy the output sink cores that reference this program
             let output_sink_cores   = program.lock().unwrap().outputs
@@ -456,7 +517,7 @@ impl SceneCore {
                 .map(|(program_stream, core)| (program_stream.clone(), core.clone()))
                 .collect::<Vec<_>>();
 
-            let updates = Self::reconnect_output_sinks(scene_core, *source_program, output_sink_cores);
+            let updates = Self::reconnect_output_sinks(scene_core, source_program, output_sink_cores);
             scene_updates.extend(updates);
         }
 
@@ -476,18 +537,18 @@ impl SceneCore {
 
         for (program_stream, core) in output_sink_cores {
             // Get the active target for this sink
-            let old_program = program_stream.active_program_for_output_sink(&core);
+            let old_program = program_stream.message_type().active_program_for_output_sink(&core);
             let target      = Ok::<_, ConnectionError>(program_stream.requested_target());
 
             // Try to reconnect it
             if let Ok(target) = target {
-                let waker = program_stream.reconnect_output_sink(scene_core, &core, source_program, target);
+                let waker = program_stream.message_type().reconnect_output_sink(scene_core, &core, source_program, target);
 
                 if let Ok(waker) = waker {
                     wakers.extend(waker);
 
                     // Generate an update if the target of the connection changed
-                    let new_program = program_stream.active_program_for_output_sink(&core);
+                    let new_program = program_stream.message_type().active_program_for_output_sink(&core);
 
                     if new_program != old_program {
                         if let Some(new_program) = new_program {
@@ -510,7 +571,7 @@ impl SceneCore {
     ///
     /// Retrieves the target for an output sink on a route
     ///
-    fn sink_target_for_route<TMessageType: SceneMessage>(&mut self, source_program_id: SubProgramId, route: ConnectionRoute) -> Result<(OutputSinkTarget<TMessageType>, Option<Waker>), ConnectionError> {
+    fn sink_target_for_route<TMessageType: SceneMessage>(&mut self, locked_core: &Arc<Mutex<SceneCore>>, source_program_id: SubProgramId, route: ConnectionRoute) -> Result<(OutputSinkTarget<TMessageType>, Option<Waker>), ConnectionError> {
         match route.endpoint() {
             ConnectionRoute::Filter(_, _)   |       // Filters can't be an endpoint, we treat them like 'None' if they show up because of a bug
             ConnectionRoute::None           => {
@@ -527,21 +588,46 @@ impl SceneCore {
                 // The target stream will be the output of the last filter
                 let filters = route.filters().collect::<Vec<_>>();
                 let stream  = filters
-                    .last().map(|last_filter| last_filter.target_stream_id_any())
-                    .unwrap_or_else(|| Ok(StreamId::with_message_type::<TMessageType>()))?;
+                    .last().map(|last_filter| last_filter.target_stream_id())
+                    .unwrap_or_else(|| StreamId::with_message_type::<TMessageType>());
 
                 // Start with the input for the target program
-                let mut target_input        = self.get_target_input(&target_program, &stream)?;
-                let mut close_when_dropped  = false;
+                let target_input    = self.get_target_input(&target_program, &stream)?;
+                let mut filter_core = None;
 
                 // Apply filters in reverse to get the core to connect
                 let mut wakers = vec![];
 
-                for filter in filters.into_iter().rev() {
-                    let (input, waker)  = filter.create_input_stream_core(self, source_program_id, target_input)?;
-                    target_input        = input;
-                    close_when_dropped  = true;
+                let mut filters = filters.into_iter();
+                if let Some(filter) = filters.next() {
+                    // Thread stealing will try to push through filter values quickly (filters can't really know when a value is retired,
+                    // so it's possible for two sends to the same program to arrive in a reversed order. Thread stealing tries harder to push
+                    // the filtered value through)
 
+                    // We have at least one filter: create a channel to run the filter
+                    let filter_stream   = InputStream::<TMessageType>::new(*target_program, locked_core, 1);
+                    filter_core         = Some(filter_stream.core());
+                    filter_stream.allow_thread_stealing(true);
+                    let recv_msg        = SingleSourceStream::from_stream(filter_stream, source_program_id);
+
+                    // Create the filter output
+                    let mut combined_filter = filter.clone();
+
+                    // Apply each following filter
+                    for filter in filters {
+                        combined_filter = combined_filter.chain(filter.clone())?;
+                    }
+
+                    // Create a program to push messages through the filter into the target core
+                    let target_input_2 = target_input.clone();
+                    let (_handle, waker) = self.start_process(async move {
+                        // Perform the filtering in the process so it runs when the core is unlocked
+                        let output_type     = combined_filter.target_stream_id();
+                        let filter_output   = combined_filter.filter_any(recv_msg).unwrap();
+                        let run_filter      = output_type.message_type().deliver_stream(source_program_id, filter_output, target_input_2).unwrap();
+
+                        run_filter.await
+                    });
                     wakers.extend(waker);
                 }
 
@@ -564,10 +650,10 @@ impl SceneCore {
                     Some(waker(Arc::new(WakeAll(Mutex::new(wakers)))))
                 };
 
-                let input_core = target_input.downcast().unwrap();
-                if close_when_dropped {
-                    Ok((OutputSinkTarget::CloseWhenDropped(Arc::downgrade(&input_core)), waker))
+                if let Some(filter_core) = filter_core {
+                    Ok((OutputSinkTarget::CloseWhenDropped(Arc::downgrade(&filter_core)), waker))
                 } else {
+                    let input_core = target_input.downcast().unwrap();
                     Ok((OutputSinkTarget::Input(Arc::downgrade(&input_core)), waker))
                 }
             },
@@ -577,14 +663,14 @@ impl SceneCore {
     ///
     /// Returns the output sink target configured for a particular stream
     ///
-    pub (crate) fn sink_for_target<TMessageType>(&mut self, source: &SubProgramId, target: StreamTarget) -> Result<(OutputSinkTarget<TMessageType>, Option<Waker>), ConnectionError>
+    pub (crate) fn sink_for_target<TMessageType>(&mut self, locked_core: &Arc<Mutex<SceneCore>>, source: &SubProgramId, target: StreamTarget) -> Result<(OutputSinkTarget<TMessageType>, Option<Waker>), ConnectionError>
     where
         TMessageType: 'static + SceneMessage,
     {
         let stream  = StreamId::with_message_type::<TMessageType>();
         let route   = self.connectome.route_for(&stream, *source, &target);
 
-        match route.and_then(|route| self.sink_target_for_route(*source, route)) {
+        match route.and_then(|route| self.sink_target_for_route(locked_core, *source, route)) {
             Ok((target, waker))                         => Ok((target, waker)),
             Err(ConnectionError::WrongInputType(_, _))  => Ok((OutputSinkTarget::Disconnected, None)),
             Err(ConnectionError::TargetNotInScene)      => Ok((OutputSinkTarget::Disconnected, None)),
@@ -837,19 +923,19 @@ impl SceneCore {
             .fold(InputState::Idle, |state, (stream_id, input_stream, _program_id)| {
                 match state {
                     InputState::Idle => {
-                        if stream_id.can_be_unblocked(input_stream) == Ok(true) {
+                        if stream_id.message_type().can_be_unblocked(input_stream) == Ok(true) {
                             InputState::CanBeUnblocked(vec![(stream_id.clone(), input_stream.clone())])
-                        } else if stream_id.is_idle(input_stream) == Ok(true) {
+                        } else if stream_id.message_type().is_idle(input_stream) == Ok(true) {
                             InputState::Idle
                         } else {
                             InputState::Busy
                         }
                     }
                     InputState::CanBeUnblocked(mut streams) => {
-                        if stream_id.can_be_unblocked(input_stream) == Ok(true) {
+                        if stream_id.message_type().can_be_unblocked(input_stream) == Ok(true) {
                             streams.push((stream_id.clone(), input_stream.clone()));
                             InputState::CanBeUnblocked(streams)
-                        } else if stream_id.is_idle(input_stream) == Ok(true) {
+                        } else if stream_id.message_type().is_idle(input_stream) == Ok(true) {
                             InputState::CanBeUnblocked(streams)
                         } else {
                             InputState::Busy
@@ -895,7 +981,7 @@ impl SceneCore {
 
             // Unblock the streams
             for (stream_id, input_core) in streams {
-                stream_id.unblock(&input_core).ok();
+                stream_id.message_type().unblock(&input_core).ok();
             }
         }
 
@@ -985,7 +1071,7 @@ impl SceneCore {
             if let (Some(program), Some(input_core)) = (program, input_core) {
                 let input_stream_id = program.lock().unwrap().input_stream_id();
 
-                input_stream_id.close_input(&input_core)
+                input_stream_id.message_type().close_input(&input_core)
             } else {
                 Ok(None)
             }
@@ -1179,7 +1265,7 @@ impl SceneCore {
         }
 
         // Fetch the input sink for the program
-        let Ok((error_target, waker)) = scene_core.lock().unwrap().sink_for_target::<Error>(&program_id, StreamTarget::Any) else { return Err(panic); };
+        let Ok((error_target, waker)) = scene_core.lock().unwrap().sink_for_target::<Error>(scene_core, &program_id, StreamTarget::Any) else { return Err(panic); };
         if let Some(waker) = waker { waker.wake(); }
 
         match &error_target {

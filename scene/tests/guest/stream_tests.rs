@@ -1,5 +1,6 @@
 use flo_scene::*;
 use flo_scene::programs::*;
+use flo_scene::messages::*;
 
 use futures::prelude::*;
 use futures::executor;
@@ -14,7 +15,7 @@ pub struct SimpleTestMessage {
     value: String,
 }
 
-impl SceneGuestMessage for SimpleTestMessage {
+impl SceneMessage for SimpleTestMessage {
     fn message_type_name() -> String {
         "flo_scene_tests::stream_tests::SimpleTestMessage".into()
     }

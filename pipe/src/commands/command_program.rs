@@ -9,6 +9,7 @@ use crate::parse_json::*;
 use flo_scene::*;
 use flo_scene::commands::*;
 use flo_scene::programs::*;
+use flo_scene::messages::*;
 
 use flo_stream::*;
 
@@ -24,7 +25,7 @@ use std::iter;
 use std::sync::*;
 
 /// Filter that maps the 'Query' message to a CommandSessionRequest message
-static COMMAND_SESSION_VARIABLE_QUERY_FILTER: Lazy<FilterHandle> = Lazy::new(|| FilterHandle::for_filter(|stream: InputStream<Query<CommandVariable>>| stream.map(|msg| CommandSessionRequest::QueryAllVariables(msg.target()))));
+static COMMAND_SESSION_VARIABLE_QUERY_FILTER: Lazy<FilterHandle> = Lazy::new(|| FilterHandle::for_filter(|stream: BoxSceneStream<Query<CommandVariable>>| stream.map(|msg| CommandSessionRequest::QueryAllVariables(msg.target()))));
 
 ///
 /// A connection to a simple command program
@@ -59,7 +60,7 @@ pub enum CommandSessionRequest {
 pub struct CommandVariable(pub String, pub serde_json::Value);
 
 impl SceneMessage for CommandSessionRequest {
-    fn initialise(scene: &impl SceneInitialisationContext) {
+    fn initialise(scene: &mut impl InitialisationContext) {
         scene.connect_programs(&*COMMAND_SESSION_VARIABLE_QUERY_FILTER, (), StreamId::with_message_type::<Query<CommandVariable>>()).unwrap();
     }
 

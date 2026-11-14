@@ -1,6 +1,8 @@
 use crate::host::*;
+use crate::host::stream_type_functions::*;
 use super::control::*;
-use super::query::*;
+
+use flo_scene_messages::prelude::*;
 
 use futures::prelude::*;
 use futures::executor;
@@ -205,10 +207,14 @@ impl TestBuilder {
     where
         TFuture: 'static + Send + Future<Output=Result<(), String>>,
     {
+        // Ensure that the type is registered
+        // TODO: add a way to register the type whenever a filter is created (a message type only encountered in filters might cause issues)
+        StreamTypeFunctions::add::<TMessage>();
+
         // Create a filter for the message type
         self.filters.entry(StreamId::with_message_type::<TMessage>())
             .or_insert_with(|| {
-                FilterHandle::for_filter(|source_stream: InputStream<TMessage>| source_stream.map(|msg| TestRequest::AnyMessage(Box::new(msg))))
+                FilterHandle::for_filter(|source_stream: BoxSceneStream<TMessage>| source_stream.map(|msg| TestRequest::AnyMessage(Box::new(msg))))
             });
 
         // Add an action to receive the message from the target
@@ -300,7 +306,7 @@ impl TestBuilder {
         // Create a filter for the message type
         let filter_handle = self.filters.entry(StreamId::with_message_type::<TMessage>())
             .or_insert_with(|| {
-                FilterHandle::for_filter(|source_stream: InputStream<TMessage>| source_stream.map(|msg| TestRequest::AnyMessage(Box::new(msg))))
+                FilterHandle::for_filter(|source_stream: BoxSceneStream<TMessage>| source_stream.map(|msg| TestRequest::AnyMessage(Box::new(msg))))
             })
             .clone();
 

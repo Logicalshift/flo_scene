@@ -3,6 +3,7 @@ use super::command_response::*;
 use flo_scene::*;
 use flo_scene::commands::*;
 use flo_scene::programs::*;
+use flo_scene::messages::*;
 
 use once_cell::sync::{Lazy};
 use serde::*;
@@ -97,8 +98,8 @@ impl JsonCommand {
 /// Starts a dispatcher that will forward `RunCommand<serde_json::Value, CommandResponse>` requests to the
 /// program that can handle them.
 ///
-pub fn start_json_command_dispatcher(scene: &impl SceneInitialisationContext, program_id: SubProgramId) {
-    scene.add_subprogram(program_id, command_dispatcher_subprogram::<JsonParameter, CommandResponse>, 1)
+pub fn start_json_command_dispatcher(scene: &mut impl InitialisationContext, program_id: SubProgramId) {
+    scene.add_subprogram(program_id, command_dispatcher_subprogram::<JsonParameter, CommandResponse>, 1).unwrap();
 }
 
 impl SceneMessage for JsonCommand {
@@ -109,7 +110,7 @@ impl SceneMessage for JsonCommand {
     #[inline]
     fn message_type_name() -> String { "flo_scene_pipe::JsonCommand".into() }
 
-    fn initialise(scene: &impl SceneInitialisationContext) {
+    fn initialise(scene: &mut impl InitialisationContext) {
         // Always run a JSON command dispatcher (this dispatches the 'run command' request)
         start_json_command_dispatcher(scene, *JSON_DISPATCHER_SUBPROGRAM);
 

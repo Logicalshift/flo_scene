@@ -1,8 +1,5 @@
 use crate::host::error::*;
-use crate::host::filter::*;
-use crate::host::stream_id::*;
-use crate::host::stream_target::*;
-use crate::host::subprogram_id::*;
+use flo_scene_messages::prelude::*;
 
 use std::collections::*;
 use std::any::{TypeId};
@@ -63,7 +60,7 @@ impl MessageTypeConnections {
     pub (super) fn with_message_type(stream_id: &StreamId) -> Self {
         // Establish the default route, if specified by the stream
         let mut targets     = HashMap::new();
-        let default_route   = stream_id.default_target();
+        let default_route   = stream_id.default_target().clone();
 
         if default_route != StreamTarget::Any {
             targets.insert(TargetSpecifier::DefaultRoute(None), default_route);
@@ -138,12 +135,12 @@ impl MessageTypeConnections {
     ///
     pub (super) fn add_source_filter(&mut self, source_filter: &FilterHandle) -> Result<(), ConnectionError> {
         // Check the input type
-        if source_filter.source_stream_id_any()?.message_type() != self.message_type {
+        if source_filter.source_stream_id().message_type() != self.message_type {
             return Err(ConnectionError::FilterInputDoesNotMatch);
         }
 
         // Add to the filters list (we retain only one source per target type, newer ones overwrite older ones)
-        let target_type = source_filter.target_stream_id_any()?.message_type();
+        let target_type = source_filter.target_stream_id().message_type();
 
         self.source_filters.retain(|(filter_type, _)| filter_type != &target_type);
         self.source_filters.push((target_type, source_filter.clone()));
