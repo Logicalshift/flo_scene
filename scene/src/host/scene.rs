@@ -12,10 +12,16 @@ use futures::prelude::*;
 use futures::channel::oneshot;
 use futures::{pin_mut};
 
-use std::collections::{HashSet};
+use std::any::*;
+use std::collections::{HashMap, HashSet};
 use std::io::{stdin, stdout, stderr, BufReader};
 use std::panic::{AssertUnwindSafe};
 use std::sync::*;
+
+///
+/// Functions to call when a scene message is first encountered in a scene
+///
+pub (super) static FIRST_USE_FUNCTIONS: LazyLock<RwLock<HashMap<TypeId, Arc<dyn Send + Sync + Fn(&Scene) -> ()>>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 
 ///
 /// A scene represents a set of running co-programs, creating a larger self-contained piece of
@@ -406,5 +412,15 @@ impl Scene {
         let stream = stream.into();
 
         SceneCore::connect_programs(&self.core, source, target, stream)
+    }
+
+    ///
+    /// Adds a function that's called the first time a message of a particular type is encountered in a scene
+    ///
+    pub fn on_first_use<TMessageType>(&self, on_first_use: impl 'static + Send + Sync + Fn(&Scene) -> ()) 
+    where 
+        TMessageType: 'static + SceneMessage,
+    {
+        FIRST_USE_FUNCTIONS.write().unwrap().insert(TypeId::of::<TMessageType>(), Arc::new(on_first_use));
     }
 }

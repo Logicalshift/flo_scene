@@ -247,6 +247,12 @@ impl StreamTypeFunctions {
                     scene.connect_programs(StreamSource::Filtered(filter.clone()), (), filter.source_stream_id()).ok();
                 }
 
+                // Call any first-use initialisers that are registered for the scene
+                let maybe_first_use = FIRST_USE_FUNCTIONS.read().unwrap().get(&TypeId::of::<TMessageType>()).cloned();
+                if let Some(first_use) = maybe_first_use {
+                    (first_use)(scene);
+                }
+
                 // Call the message-specific initialisation
                 let mut init_context = SceneInitialisationContext::with_core(scene.core());
                 TMessageType::initialise(&mut init_context)
