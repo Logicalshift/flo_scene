@@ -10,11 +10,11 @@ use futures::prelude::*;
 use alloc::string::{String};
 use core::panic::{PanicInfo};
 
-extern crate wee_alloc;
+extern crate lol_alloc;
 
 // Use `wee_alloc` as the global allocator.
 #[global_allocator]
-static ALLOC: wee_alloc::WeeAlloc = wee_alloc::WeeAlloc::INIT;
+static ALLOC: lol_alloc::LockedAllocator<lol_alloc::FreeListAllocator> = lol_alloc::LockedAllocator::new(lol_alloc::FreeListAllocator::new());
 
 // As this is a no_std crate, we need to supply our own panic handler. This also acts as a check that std isn't
 // being linked in: if any dependency pulls in std, this will fail to build with a duplicate `panic_impl` lang item.
