@@ -11,6 +11,7 @@
 
 use flo_scene::*;
 use flo_scene::host::programs::*;
+use flo_scene::messages::*;
 
 use futures::prelude::*;
 

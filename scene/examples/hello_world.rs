@@ -8,6 +8,7 @@
 
 use flo_scene::*;
 use flo_scene::programs::*;
+use flo_scene::messages::*;
 
 use futures::executor;
 

@@ -19,6 +19,7 @@ pub mod prelude {
     pub use crate::errors::*;
     pub use crate::messages::*;
     pub use crate::core::*;
+    pub use crate::io::*;
     pub use crate::no_std;
 
     pub use uuid;

@@ -1,6 +1,7 @@
 use flo_scene::*;
 use flo_scene::commands::*;
 use flo_scene::programs::*;
+use flo_scene::messages::*;
 use flo_scene_pipe::*;
 use flo_scene_pipe::commands::*;
 use flo_scene_pipe::standard_json_commands::*;

@@ -10,3 +10,6 @@
 mod log;
 mod text_input;
 mod text_output;
+
+pub use text_input::*;
+pub use text_output::*;

@@ -21,7 +21,7 @@ pub use log::*;
 pub use log_ext::*;
 pub use text_output::*;
 pub use text_input::*;
-pub use idle_request::*;
+pub (crate) use idle_request::*;
 pub use timer::*;
 pub use test::*;
 pub use subscription::*;

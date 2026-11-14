@@ -1,5 +1,6 @@
 use flo_scene::*;
 use flo_scene::programs::*;
+use flo_scene::messages::*;
 
 use std::io::*;
 
