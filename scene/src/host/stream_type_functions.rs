@@ -777,6 +777,7 @@ fn create_default_serializer_filters<TMessage: SceneMessage>() -> Vec<FilterHand
 ///
 /// Runs a host subprogram that relays and processes actions from a guest program
 ///
+#[cfg(all(feature="postcard", feature="guest_programs"))]
 #[inline]
 pub fn run_host_subprogram_postcard(
     type_id:            &TypeId, 
