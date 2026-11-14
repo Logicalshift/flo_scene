@@ -464,7 +464,7 @@ impl StreamTypeFunctions {
 ///
 /// Extensions for TypeId that allows arbitrary types to be used in flo_scene streams
 ///
-pub trait StreamTypeFunctionsExt {
+pub (crate) trait StreamTypeFunctionsExt {
     fn input_stream_core_type(&self) -> Result<TypeId, ConnectionError>;
     fn close_input(&self, input_stream: &Arc<dyn Send + Sync + Any>) -> Result<Option<Waker>, ConnectionError>;
     fn is_idle(&self, input_stream: &Arc<dyn Send + Sync  + Any>) -> Result<bool, ConnectionError>;
@@ -772,4 +772,18 @@ fn create_default_serializer_filters<TMessage: SceneMessage>() -> Vec<FilterHand
     };
 
     filters.collect()
+}
+
+///
+/// Runs a host subprogram that relays and processes actions from a guest program
+///
+#[inline]
+pub fn run_host_subprogram_postcard(
+    type_id:            &TypeId, 
+    program_id:         SubProgramId, 
+    max_input_waiting:  usize, 
+    actions:            Sender<GuestAction>, 
+    results:            impl 'static + Send + Stream<Item=GuestResult>
+) -> Result<SceneControl, ConnectionError> {
+    type_id.run_host_subprogram_postcard(program_id, max_input_waiting, actions, results)
 }
