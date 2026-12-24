@@ -363,6 +363,7 @@ pub fn animate_binding(description: AnimationDescription, context: &SceneContext
 #[cfg(test)]
 mod test {
     use super::*;
+    use flo_scene::programs::*;
 
     #[test]
     fn update_animation_binding() {
