@@ -903,6 +903,7 @@ name = "flo_scene_binding"
 version = "0.3.0"
 dependencies = [
  "flo_binding",
+ "flo_rope",
  "flo_scene",
  "futures",
  "postcard",
