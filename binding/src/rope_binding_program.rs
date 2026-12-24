@@ -163,9 +163,15 @@ where
 
                             // Wait until the scene is idle to perform the action
                             BindingTrigger::WaitForIdle => {
-                                // Store the change and request an idle notification to perform the action
+                                // Request an idle notification if one isn't already pending, then store the
+                                // change. Only one idle request is outstanding at any time, so a batch of
+                                // changes results in a single notification (the queue is only emptied when
+                                // the notification arrives, or when the program shuts down).
+                                if pending_changes.is_empty() {
+                                    idle_requests.send(IdleRequest::WhenIdle(our_program_id)).await.ok();
+                                }
+
                                 pending_changes.push(change);
-                                idle_requests.send(IdleRequest::WhenIdle(our_program_id)).await.ok();
                             }
                         }
                     }
@@ -657,5 +663,135 @@ mod test {
                 }
             })
             .run_in_scene(&scene, SubProgramId::new());
+    }
+
+    #[test]
+    pub fn only_one_idle_request_is_pending_at_a_time() {
+        // Use a scene with only the control program, so the standard idle program can be replaced with a
+        // fake one that counts requests (the control program is needed to shut the rope program down)
+        let scene = Scene::with_standard_programs([*SCENE_CONTROL_PROGRAM]);
+
+        #[derive(Serialize, Deserialize)]
+        enum TestMessage {
+            RopeChanged(RopeBindingUpdate<char, ()>),
+        }
+
+        impl SceneMessage for TestMessage { }
+
+        let rope_mut     = RopeBindingMut::<char, ()>::new();
+        let program_id   = SubProgramId::called("RopeBindingSubProgram");
+        let program_rope = rope_mut.clone();
+
+        // Fake idle program: IdleRequest messages are routed to this program ID by default. It counts the
+        // WhenIdle requests sent by the rope program and never sends notifications, so queued changes stay
+        // pending until the rope program shuts down.
+        let idle_request_count = Arc::new(Mutex::new(0usize));
+        {
+            let idle_request_count = idle_request_count.clone();
+
+            scene.add_subprogram(*IDLE_NOTIFICATION_PROGRAM, move |input: InputStream<IdleRequest>, _context| {
+                let idle_request_count = idle_request_count.clone();
+
+                async move {
+                    let mut input = input;
+
+                    while let Some(request) = input.next().await {
+                        if let IdleRequest::WhenIdle(target) = request {
+                            if target == program_id {
+                                *idle_request_count.lock().unwrap() += 1;
+                            }
+                        }
+                    }
+                }
+            }, 100);
+        }
+
+        // The action applies each action it receives to a mirror rope (starting empty) and relays it as a message
+        let mirror = Arc::new(Mutex::new(AttributedRope::<char, ()>::new()));
+        let action = {
+            let mirror = mirror.clone();
+
+            RopeBindingAction::new(move |change: RopeAction<char, ()>, context| {
+                let mirror = mirror.clone();
+
+                async move {
+                    mirror.lock().unwrap().edit(change.clone());
+                    context.send_message(TestMessage::RopeChanged(change.into())).await.ok();
+                }
+            })
+        };
+
+        scene.add_subprogram(program_id, move |input, context| rope_binding_program(input, context, program_rope, action), 20);
+
+        // Command that inserts a character into the rope
+        struct EditRope(Arc<RopeBindingMut<char, ()>>, usize, char);
+
+        impl Clone for EditRope {
+            #[inline]
+            fn clone(&self) -> Self {
+                EditRope(Arc::clone(&self.0), self.1, self.2)
+            }
+        }
+
+        impl Command for EditRope {
+            type Input   = ();
+            type Output  = ();
+            type Message = ();
+
+            fn run<'a>(&'a self, _command_input: impl 'static + Send + Stream<Item=()>, _: InputStream<()>, _context: SceneContext) -> impl 'a + Send + Future<Output=()> {
+                let (rope, pos, ch) = (self.0.clone(), self.1, self.2);
+
+                async move {
+                    rope.replace(pos..pos, std::iter::once(ch));
+                }
+            }
+        }
+
+        // Command that shuts down the rope binding program by closing its input stream
+        struct CloseProgram(SubProgramId);
+
+        impl Clone for CloseProgram {
+            #[inline]
+            fn clone(&self) -> Self {
+                CloseProgram(self.0)
+            }
+        }
+
+        impl Command for CloseProgram {
+            type Input   = ();
+            type Output  = ();
+            type Message = ();
+
+            fn run<'a>(&'a self, _command_input: impl 'static + Send + Stream<Item=()>, _: InputStream<()>, context: SceneContext) -> impl 'a + Send + Future<Output=()> {
+                let program_id = self.0;
+
+                async move {
+                    context.close_subprogram(program_id).ok();
+                }
+            }
+        }
+
+        let rope_mut = Arc::new(rope_mut);
+
+        // Test: two edits are queued (the fake idle program never sends a notification), then the program is
+        // shut down, which performs the queued changes
+        TestBuilder::new()
+            .run_command(EditRope(rope_mut.clone(), 0, 'H'), vec![], |_| Ok(()))
+            .run_command(EditRope(rope_mut.clone(), 1, 'i'), vec![], |_| Ok(()))
+            .run_command(CloseProgram(program_id), vec![], |_| Ok(()))
+            .expect_message(move |_msg: TestMessage| Ok(()))
+            .expect_message(move |_msg: TestMessage| Ok(()))
+            .run_in_scene(&scene, SubProgramId::new());
+
+        // Both changes should have been performed, reconstructing the rope
+        {
+            let mirror = mirror.lock().unwrap();
+            let cells: Vec<char> = mirror.read_cells(0..mirror.len()).cloned().collect();
+
+            assert_eq!(cells.iter().collect::<String>(), "Hi", "mirror rope should contain both edits");
+        }
+
+        // ...and only one idle request should have been sent for the whole batch of changes
+        assert_eq!(*idle_request_count.lock().unwrap(), 1, "expected a single idle request for the batch of changes");
     }
 }
