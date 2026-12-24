@@ -794,4 +794,254 @@ mod test {
         // ...and only one idle request should have been sent for the whole batch of changes
         assert_eq!(*idle_request_count.lock().unwrap(), 1, "expected a single idle request for the batch of changes");
     }
+
+    #[test]
+    pub fn changes_are_performed_when_the_scene_becomes_idle() {
+        let scene = Scene::default();
+
+        #[derive(Serialize, Deserialize)]
+        enum TestMessage {
+            RopeChanged(RopeBindingUpdate<char, ()>),
+        }
+
+        impl SceneMessage for TestMessage { }
+
+        let rope_mut     = Arc::new(RopeBindingMut::<char, ()>::new());
+        let program_id   = SubProgramId::called("RopeBindingSubProgram");
+        let program_rope = rope_mut.as_ref().clone();
+
+        // The action applies each action it receives to a mirror rope (starting empty) and relays it as a message
+        let mirror = Arc::new(Mutex::new(AttributedRope::<char, ()>::new()));
+        let action = {
+            let mirror = mirror.clone();
+
+            RopeBindingAction::new(move |change: RopeAction<char, ()>, context| {
+                let mirror = mirror.clone();
+
+                async move {
+                    mirror.lock().unwrap().edit(change.clone());
+                    context.send_message(TestMessage::RopeChanged(change.into())).await.ok();
+                }
+            })
+        };
+
+        scene.add_subprogram(program_id, move |input, context| rope_binding_program(input, context, program_rope, action), 20);
+
+        // Command that makes several edits to the rope in one go
+        struct EditRope(Arc<RopeBindingMut<char, ()>>);
+
+        impl Clone for EditRope {
+            #[inline]
+            fn clone(&self) -> Self {
+                EditRope(Arc::clone(&self.0))
+            }
+        }
+
+        impl Command for EditRope {
+            type Input   = ();
+            type Output  = ();
+            type Message = ();
+
+            fn run<'a>(&'a self, _command_input: impl 'static + Send + Stream<Item=()>, _: InputStream<()>, _context: SceneContext) -> impl 'a + Send + Future<Output=()> {
+                let rope = self.0.clone();
+
+                async move {
+                    rope.replace(0..0, "H".chars());
+                    rope.replace(1..1, "i".chars());
+                    rope.replace(2..2, "!".chars());
+                }
+            }
+        }
+
+        // Test: with the default (WaitForIdle) trigger the changes are queued and then all performed when
+        // the scene becomes idle, in an order that reconstructs the rope
+        TestBuilder::new()
+            .run_command(EditRope(rope_mut), vec![], |_| Ok(()))
+            .expect_message(move |_msg: TestMessage| Ok(()))
+            .expect_message(move |_msg: TestMessage| Ok(()))
+            .expect_message(move |_msg: TestMessage| Ok(()))
+            .run_in_scene(&scene, SubProgramId::new());
+
+        let mirror = mirror.lock().unwrap();
+        let cells: Vec<char> = mirror.read_cells(0..mirror.len()).cloned().collect();
+
+        assert_eq!(cells.iter().collect::<String>(), "Hi!", "mirror rope should reconstruct the edited rope");
+    }
+
+    #[test]
+    pub fn immediate_trigger_performs_changes_without_waiting_for_idle() {
+        let scene = Scene::default();
+
+        #[derive(Serialize, Deserialize)]
+        enum TestMessage {
+            RopeChanged(RopeBindingUpdate<char, ()>),
+        }
+
+        impl SceneMessage for TestMessage { }
+
+        let rope_mut     = Arc::new(RopeBindingMut::<char, ()>::new());
+        let program_id   = SubProgramId::called("RopeBindingSubProgram");
+        let program_rope = rope_mut.as_ref().clone();
+
+        // The action applies each action it receives to a mirror rope (starting empty) and relays it as a message
+        let mirror = Arc::new(Mutex::new(AttributedRope::<char, ()>::new()));
+        let action = {
+            let mirror = mirror.clone();
+
+            RopeBindingAction::new(move |change: RopeAction<char, ()>, context| {
+                let mirror = mirror.clone();
+
+                async move {
+                    mirror.lock().unwrap().edit(change.clone());
+                    context.send_message(TestMessage::RopeChanged(change.into())).await.ok();
+                }
+            }).with_trigger(BindingTrigger::Immediate)
+        };
+
+        scene.add_subprogram(program_id, move |input, context| rope_binding_program(input, context, program_rope, action), 20);
+
+        // Command that suppresses idle notifications: with the WaitForIdle trigger nothing would ever be
+        // performed, so any actions performed here must come from the Immediate trigger
+        struct SuppressIdle;
+
+        impl Clone for SuppressIdle {
+            #[inline]
+            fn clone(&self) -> Self {
+                SuppressIdle
+            }
+        }
+
+        impl Command for SuppressIdle {
+            type Input   = ();
+            type Output  = ();
+            type Message = ();
+
+            fn run<'a>(&'a self, _command_input: impl 'static + Send + Stream<Item=()>, _: InputStream<()>, context: SceneContext) -> impl 'a + Send + Future<Output=()> {
+                async move {
+                    let mut idle_requests = context.send::<IdleRequest>(()).unwrap();
+                    idle_requests.send(IdleRequest::SuppressNotifications).await.ok();
+                }
+            }
+        }
+
+        // Command that makes several edits to the rope in one go
+        struct EditRope(Arc<RopeBindingMut<char, ()>>);
+
+        impl Clone for EditRope {
+            #[inline]
+            fn clone(&self) -> Self {
+                EditRope(Arc::clone(&self.0))
+            }
+        }
+
+        impl Command for EditRope {
+            type Input   = ();
+            type Output  = ();
+            type Message = ();
+
+            fn run<'a>(&'a self, _command_input: impl 'static + Send + Stream<Item=()>, _: InputStream<()>, _context: SceneContext) -> impl 'a + Send + Future<Output=()> {
+                let rope = self.0.clone();
+
+                async move {
+                    rope.replace(0..0, "H".chars());
+                    rope.replace(1..1, "i".chars());
+                    rope.replace(2..2, "!".chars());
+                }
+            }
+        }
+
+        // Test: the changes are performed even though idle notifications are suppressed
+        TestBuilder::new()
+            .run_command(SuppressIdle, vec![], |_| Ok(()))
+            .run_command(EditRope(rope_mut), vec![], |_| Ok(()))
+            .expect_message(move |_msg: TestMessage| Ok(()))
+            .expect_message(move |_msg: TestMessage| Ok(()))
+            .expect_message(move |_msg: TestMessage| Ok(()))
+            .run_in_scene(&scene, SubProgramId::new());
+
+        let mirror = mirror.lock().unwrap();
+        let cells: Vec<char> = mirror.read_cells(0..mirror.len()).cloned().collect();
+
+        assert_eq!(cells.iter().collect::<String>(), "Hi!", "mirror rope should reconstruct the edited rope");
+    }
+
+    #[test]
+    pub fn program_stops_when_the_parent_program_stops() {
+        let scene = Scene::default();
+
+        #[derive(Serialize, Deserialize)]
+        enum TestMessage {
+            RopeChanged(RopeBindingUpdate<char, ()>),
+            Stopped,
+        }
+
+        impl SceneMessage for TestMessage { }
+
+        // Input message type for the parent program (it runs until its input stream is closed)
+        #[derive(Serialize, Deserialize)]
+        struct ParentMsg;
+
+        impl SceneMessage for ParentMsg { }
+
+        let test_program_id = SubProgramId::new();
+        let rope_mut     = Arc::new(RopeBindingMut::<char, ()>::new());
+        let program_id   = SubProgramId::called("RopeBindingSubProgram");
+        let parent_id    = SubProgramId::called("ParentProgram");
+        let program_rope = rope_mut.as_ref().clone();
+
+        // Pre-load the rope: the initial state action proves the program has started (and subscribed)
+        rope_mut.replace(0..0, "Hi".chars());
+
+        // Rope program: stops when the parent stops, and sends a message from its stop action
+        let action = RopeBindingAction::new(|change: RopeAction<char, ()>, context| async move {
+            context.send_message(TestMessage::RopeChanged(change.into())).await.ok();
+        })
+        .with_parent_program(parent_id)
+        .with_stop_action(|context| async move {
+            context.send_message(TestMessage::Stopped).await.ok();
+        });
+
+        scene.add_subprogram(program_id, move |input, context| rope_binding_program(input, context, program_rope, action), 20);
+
+        // The parent program runs until its input stream is closed. It is started via SceneControl after
+        // the rope program has subscribed: programs started before a subscription arrives are 'historic'
+        // and their updates are not tracked by the control program.
+        let start_parent = SceneProgramFn::start_program(parent_id, move |mut input: InputStream<ParentMsg>, _context| async move {
+            input.next().await;
+        }, 20);
+
+        // Test: the rope program subscribes to scene updates when it starts; once the subscription is
+        // registered (wait for idle), starting and then stopping the parent should shut the rope program
+        // down and run its stop action
+        TestBuilder::new()
+            .expect_message(move |msg: TestMessage| {
+                // The initial state of the rope is sent when the program starts (and subscribes)
+                match msg {
+                    TestMessage::RopeChanged(update) => {
+                        if *update == RopeAction::ReplaceAttributes(0..0, "Hi".chars().collect(), ()) {
+                            Ok(())
+                        } else {
+                            Err(format!("Unexpected initial action: {:?}", *update))
+                        }
+                    }
+
+                    TestMessage::Stopped => Err("Stop action ran before the program started".into()),
+                }
+            })
+            // Wait for the scene to become idle so the subscription is registered before the parent starts
+            .send_message(IdleRequest::WhenIdle(test_program_id))
+            .expect_message(move |_msg: IdleNotification| Ok(()))
+            // Start the parent via SceneControl, then stop it by closing its input stream
+            .send_message(SceneControl::Start(start_parent))
+            .send_message(SceneControl::Close(parent_id))
+            // The rope program should receive the 'stopped' update and run its stop action
+            .expect_message(move |msg: TestMessage| {
+                match msg {
+                    TestMessage::Stopped => Ok(()),
+
+                    TestMessage::RopeChanged(update) => Err(format!("Unexpected change: {:?}", *update)),
+                }
+            })
+            .run_in_scene(&scene, test_program_id);
+    }
 }
