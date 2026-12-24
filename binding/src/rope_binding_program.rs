@@ -569,12 +569,15 @@ mod test {
 
     #[test]
     pub fn pending_changes_are_sent_when_the_program_shuts_down() {
-        let scene = Scene::default();
+        // Use a scene with only the control program, so the standard idle program can be replaced with a
+        // fake one (the control program is needed to shut the rope program down)
+        let scene = Scene::with_standard_programs([*SCENE_CONTROL_PROGRAM]);
 
-        // Message that we send when the rope is changed
+        // Messages that we send when the rope is changed or an idle callback is requested
         #[derive(Serialize, Deserialize)]
         enum TestMessage {
             RopeChanged(RopeBindingUpdate<char, ()>),
+            IdleRequested,
         }
 
         impl SceneMessage for TestMessage { }
@@ -584,6 +587,23 @@ mod test {
         let program_id   = SubProgramId::called("RopeBindingSubProgram");
         let program_rope = rope_mut.clone();
 
+        // Fake idle program: IdleRequest messages are routed to this program ID by default. It never sends
+        // idle notifications, so queued changes stay pending until the rope program shuts down. It relays
+        // the rope program's WhenIdle requests to the test program as a barrier: the request is sent in the
+        // same poll that queues the change, so receiving it shows the change has been queued (without this,
+        // the CloseProgram command below could overtake the change notification).
+        scene.add_subprogram(*IDLE_NOTIFICATION_PROGRAM, move |input: InputStream<IdleRequest>, context| async move {
+            let mut input = input;
+
+            while let Some(request) = input.next().await {
+                if let IdleRequest::WhenIdle(target) = request {
+                    if target == program_id {
+                        context.send_message(TestMessage::IdleRequested).await.ok();
+                    }
+                }
+            }
+        }, 100);
+
         // Set up the rope binding program with the default (WaitForIdle) trigger, so that changes are
         // queued up until the scene becomes idle. It sends a message for each action it performs.
         let action = RopeBindingAction::new(|change: RopeAction<char, ()>, context| async move {
@@ -592,8 +612,8 @@ mod test {
 
         scene.add_subprogram(program_id, move |input, context| rope_binding_program(input, context, program_rope, action), 20);
 
-        // Command that suppresses idle notifications and then edits the rope: the change will queue up
-        // in the program as it is never notified that the scene has become idle
+        // Command that edits the rope: the change will queue up in the program as it is never notified
+        // that the scene has become idle
         struct EditRope(Arc<RopeBindingMut<char, ()>>);
 
         impl Clone for EditRope {
@@ -608,14 +628,10 @@ mod test {
             type Output  = ();
             type Message = ();
 
-            fn run<'a>(&'a self, _command_input: impl 'static + Send + Stream<Item=()>, _: InputStream<()>, context: SceneContext) -> impl 'a + Send + Future<Output=()> {
+            fn run<'a>(&'a self, _command_input: impl 'static + Send + Stream<Item=()>, _: InputStream<()>, _context: SceneContext) -> impl 'a + Send + Future<Output=()> {
                 let rope = self.0.clone();
 
                 async move {
-                    // Suppress idle notifications so the queued change is not performed before shutdown
-                    let mut idle_requests = context.send::<IdleRequest>(()).unwrap();
-                    idle_requests.send(IdleRequest::SuppressNotifications).await.ok();
-
                     // Edit the rope
                     rope.replace(0..0, "Hi".chars());
                 }
@@ -647,9 +663,17 @@ mod test {
         }
 
         // Test: the queued change is still sent to the action when the program shuts down, even though
-        // the scene never became idle (so it would otherwise have been dropped)
+        // the scene never became idle (so it would otherwise have been dropped). The IdleRequested message
+        // is a barrier: it arrives once the rope program has queued the change, so the CloseProgram command
+        // cannot race with the change notification.
         TestBuilder::new()
             .run_command(EditRope(Arc::new(rope_mut)), vec![], |_| Ok(()))
+            .expect_message(move |msg: TestMessage| {
+                match msg {
+                    TestMessage::IdleRequested => Ok(()),
+                    TestMessage::RopeChanged(update) => Err(format!("Change performed before the program shut down: {:?}", *update)),
+                }
+            })
             .run_command(CloseProgram(program_id), vec![], |_| Ok(()))
             .expect_message(move |msg: TestMessage| {
                 match msg {
@@ -660,6 +684,8 @@ mod test {
                             Err(format!("Unexpected change: {:?}", *update))
                         }
                     }
+
+                    TestMessage::IdleRequested => Err("Unexpected extra idle request".into()),
                 }
             })
             .run_in_scene(&scene, SubProgramId::new());
@@ -674,6 +700,7 @@ mod test {
         #[derive(Serialize, Deserialize)]
         enum TestMessage {
             RopeChanged(RopeBindingUpdate<char, ()>),
+            IdleRequested,
         }
 
         impl SceneMessage for TestMessage { }
@@ -684,12 +711,15 @@ mod test {
 
         // Fake idle program: IdleRequest messages are routed to this program ID by default. It counts the
         // WhenIdle requests sent by the rope program and never sends notifications, so queued changes stay
-        // pending until the rope program shuts down.
+        // pending until the rope program shuts down. It also relays each request to the test program as a
+        // barrier: the request is sent in the same poll that queues the changes, so receiving it shows the
+        // changes have been queued (without this, the CloseProgram command below could overtake the change
+        // notification).
         let idle_request_count = Arc::new(Mutex::new(0usize));
         {
             let idle_request_count = idle_request_count.clone();
 
-            scene.add_subprogram(*IDLE_NOTIFICATION_PROGRAM, move |input: InputStream<IdleRequest>, _context| {
+            scene.add_subprogram(*IDLE_NOTIFICATION_PROGRAM, move |input: InputStream<IdleRequest>, context| {
                 let idle_request_count = idle_request_count.clone();
 
                 async move {
@@ -699,6 +729,7 @@ mod test {
                         if let IdleRequest::WhenIdle(target) = request {
                             if target == program_id {
                                 *idle_request_count.lock().unwrap() += 1;
+                                context.send_message(TestMessage::IdleRequested).await.ok();
                             }
                         }
                     }
@@ -723,13 +754,14 @@ mod test {
 
         scene.add_subprogram(program_id, move |input, context| rope_binding_program(input, context, program_rope, action), 20);
 
-        // Command that inserts a character into the rope
-        struct EditRope(Arc<RopeBindingMut<char, ()>>, usize, char);
+        // Command that inserts two characters into the rope in one go. Both edits are made in a single
+        // command so that they are delivered to the rope program as a single batch of changes.
+        struct EditRope(Arc<RopeBindingMut<char, ()>>);
 
         impl Clone for EditRope {
             #[inline]
             fn clone(&self) -> Self {
-                EditRope(Arc::clone(&self.0), self.1, self.2)
+                EditRope(Arc::clone(&self.0))
             }
         }
 
@@ -739,10 +771,11 @@ mod test {
             type Message = ();
 
             fn run<'a>(&'a self, _command_input: impl 'static + Send + Stream<Item=()>, _: InputStream<()>, _context: SceneContext) -> impl 'a + Send + Future<Output=()> {
-                let (rope, pos, ch) = (self.0.clone(), self.1, self.2);
+                let rope = self.0.clone();
 
                 async move {
-                    rope.replace(pos..pos, std::iter::once(ch));
+                    rope.replace(0..0, std::iter::once('H'));
+                    rope.replace(1..1, std::iter::once('i'));
                 }
             }
         }
@@ -774,10 +807,16 @@ mod test {
         let rope_mut = Arc::new(rope_mut);
 
         // Test: two edits are queued (the fake idle program never sends a notification), then the program is
-        // shut down, which performs the queued changes
+        // shut down, which performs the queued changes. The IdleRequested barrier ensures the CloseProgram
+        // command is not sent until the rope program has queued the changes.
         TestBuilder::new()
-            .run_command(EditRope(rope_mut.clone(), 0, 'H'), vec![], |_| Ok(()))
-            .run_command(EditRope(rope_mut.clone(), 1, 'i'), vec![], |_| Ok(()))
+            .run_command(EditRope(rope_mut.clone()), vec![], |_| Ok(()))
+            .expect_message(move |msg: TestMessage| {
+                match msg {
+                    TestMessage::IdleRequested => Ok(()),
+                    TestMessage::RopeChanged(update) => Err(format!("Change performed before the program shut down: {:?}", *update)),
+                }
+            })
             .run_command(CloseProgram(program_id), vec![], |_| Ok(()))
             .expect_message(move |_msg: TestMessage| Ok(()))
             .expect_message(move |_msg: TestMessage| Ok(()))
