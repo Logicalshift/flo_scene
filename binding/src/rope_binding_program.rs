@@ -177,6 +177,12 @@ where
         }
     }
 
+    // Perform any changes that are still waiting for the scene to become idle before shutting down,
+    // so that the receiver doesn't miss the last edits to the rope.
+    for change in pending_changes.drain(..) {
+        (action.action)(change, context.clone()).await;
+    }
+
     // Perform any shutdown actions when the program ends
     if let Some(on_stop) = action.on_stop.take() {
         (on_stop)(context.clone()).await;
@@ -548,6 +554,104 @@ mod test {
                             Ok(())
                         } else {
                             Err(format!("Mirror does not match source: mirror {:?}, source {:?}", mirror_state, source_state))
+                        }
+                    }
+                }
+            })
+            .run_in_scene(&scene, SubProgramId::new());
+    }
+
+    #[test]
+    pub fn pending_changes_are_sent_when_the_program_shuts_down() {
+        let scene = Scene::default();
+
+        // Message that we send when the rope is changed
+        #[derive(Serialize, Deserialize)]
+        enum TestMessage {
+            RopeChanged(RopeBindingUpdate<char, ()>),
+        }
+
+        impl SceneMessage for TestMessage { }
+
+        // Create a rope binding that we can edit
+        let rope_mut     = RopeBindingMut::<char, ()>::new();
+        let program_id   = SubProgramId::called("RopeBindingSubProgram");
+        let program_rope = rope_mut.clone();
+
+        // Set up the rope binding program with the default (WaitForIdle) trigger, so that changes are
+        // queued up until the scene becomes idle. It sends a message for each action it performs.
+        let action = RopeBindingAction::new(|change: RopeAction<char, ()>, context| async move {
+            context.send_message(TestMessage::RopeChanged(change.into())).await.ok();
+        });
+
+        scene.add_subprogram(program_id, move |input, context| rope_binding_program(input, context, program_rope, action), 20);
+
+        // Command that suppresses idle notifications and then edits the rope: the change will queue up
+        // in the program as it is never notified that the scene has become idle
+        struct EditRope(Arc<RopeBindingMut<char, ()>>);
+
+        impl Clone for EditRope {
+            #[inline]
+            fn clone(&self) -> Self {
+                EditRope(Arc::clone(&self.0))
+            }
+        }
+
+        impl Command for EditRope {
+            type Input   = ();
+            type Output  = ();
+            type Message = ();
+
+            fn run<'a>(&'a self, _command_input: impl 'static + Send + Stream<Item=()>, _: InputStream<()>, context: SceneContext) -> impl 'a + Send + Future<Output=()> {
+                let rope = self.0.clone();
+
+                async move {
+                    // Suppress idle notifications so the queued change is not performed before shutdown
+                    let mut idle_requests = context.send::<IdleRequest>(()).unwrap();
+                    idle_requests.send(IdleRequest::SuppressNotifications).await.ok();
+
+                    // Edit the rope
+                    rope.replace(0..0, "Hi".chars());
+                }
+            }
+        }
+
+        // Command that shuts down the rope binding program by closing its input stream
+        struct CloseProgram(SubProgramId);
+
+        impl Clone for CloseProgram {
+            #[inline]
+            fn clone(&self) -> Self {
+                CloseProgram(self.0)
+            }
+        }
+
+        impl Command for CloseProgram {
+            type Input   = ();
+            type Output  = ();
+            type Message = ();
+
+            fn run<'a>(&'a self, _command_input: impl 'static + Send + Stream<Item=()>, _: InputStream<()>, context: SceneContext) -> impl 'a + Send + Future<Output=()> {
+                let program_id = self.0;
+
+                async move {
+                    context.close_subprogram(program_id).ok();
+                }
+            }
+        }
+
+        // Test: the queued change is still sent to the action when the program shuts down, even though
+        // the scene never became idle (so it would otherwise have been dropped)
+        TestBuilder::new()
+            .run_command(EditRope(Arc::new(rope_mut)), vec![], |_| Ok(()))
+            .run_command(CloseProgram(program_id), vec![], |_| Ok(()))
+            .expect_message(move |msg: TestMessage| {
+                match msg {
+                    TestMessage::RopeChanged(update) => {
+                        if *update == RopeAction::Replace(0..0, "Hi".chars().collect()) {
+                            Ok(())
+                        } else {
+                            Err(format!("Unexpected change: {:?}", *update))
                         }
                     }
                 }
