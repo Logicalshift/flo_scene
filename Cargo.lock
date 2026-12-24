@@ -867,9 +867,9 @@ dependencies = [
 
 [[package]]
 name = "flo_binding"
-version = "3.0.0"
+version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91769ada05889ec18493999206332f369c57510f6b2a5fffe00d5a7ed2de4f87"
+checksum = "c01dc751cda015c57d8dec0975dfb810ddfb2f0c73ec5ba5134b55c09508d5f5"
 dependencies = [
  "desync",
  "flo_rope",
