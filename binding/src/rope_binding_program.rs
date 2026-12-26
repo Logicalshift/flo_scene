@@ -22,7 +22,7 @@ use std::marker::{PhantomData};
 ///
 /// When the program starts, the action is also called with a set of actions describing the initial state 
 /// of the rope; the receiver is assumed to start with an empty rope, so these actions insert each 
-/// attribute range at the position reached so far.
+/// attribute range into it.
 ///
 pub struct RopeBindingAction<TCell, TAttribute, TFn, TFuture> {
     /// The action to take when the rope is changed
@@ -50,9 +50,10 @@ pub struct RopeBindingAction<TCell, TAttribute, TFn, TFuture> {
 /// perform the action immediately or when the scene becomes idle, a 'parent program' that will cause the rope binding 
 /// program to stop when the parent stops, and the action to perform when the rope binding program is shutting down.
 ///
-/// When the program starts, the initial state of the rope is also sent as a set of actions (one per attribute range, 
-/// inserted at the position reached so far) so that a receiver starting from an empty rope can be brought up to date. 
-/// These initial actions are performed immediately, regardless of the trigger setting.
+/// When the program starts, the initial state of the rope is also sent as a set of actions (one per attribute range) 
+/// so that a receiver starting from an empty rope can be brought up to date. The initial state is read from the same 
+/// stream that follows the rope's changes, so an edit made while the program is starting up is included in that 
+/// initial state rather than being missed.
 ///
 /// ```
 /// # use flo_scene::*;
@@ -90,35 +91,8 @@ where
         context.send_message(SceneControl::Subscribe(our_program_id.into())).await.ok();
     }
 
-    // Read the initial state of the rope before starting to follow its changes.
-    let initial_rope = rope.get();
-
-    // Follow the changes to the rope: this stream supplies each editing action as it's made.
-    // TODO: race condition if the rope changes between the 'get' and changes call here
-    let changes = rope.follow_changes();
-
-    // Send the initial state of the rope as a set of actions. The receiver is assumed to start with an
-    // empty rope, so each attribute range is inserted at the position reached so far (the same way that
-    // RopeBinding::get() materializes a copy of a rope).
-    let mut pos = 0;
-    let len     = initial_rope.len();
-
-    while pos < len {
-        let (attr, range) = initial_rope.read_attributes(pos);
-
-        if range.len() == 0 {
-            pos += 1;
-            continue;
-        }
-
-        let attr      = attr.clone();
-        let cells     = initial_rope.read_cells(range.clone()).cloned().collect::<Vec<TCell>>();
-        let start     = pos;
-
-        pos = range.end;
-
-        (action.action)(RopeAction::ReplaceAttributes(start..start, cells, attr), context.clone()).await;
-    }
+    // Follow the changes to the rope, starting from an empty rope.
+    let changes = rope.follow_changes_from_empty();
 
     // Fuse the input and change streams so they can be polled together below
     let mut input_stream = input_stream.fuse();
@@ -505,41 +479,36 @@ mod test {
             }
         }
 
-        // Test: the initial state is sent as one action per attribute range, and applying all of the 
-        // actions in order to an empty rope reproduces the source rope exactly (cells and attributes)
+        // Test: the initial state is sent as a set of actions which, applied to an empty rope, reproduce the
+        // source rope exactly (cells and attributes). The order and positions of those actions are an
+        // implementation detail of how the initial state is generated, so rather than checking each action
+        // individually we check that the mirror matches the source once they've all been sent.
         let mirror_check = mirror.clone();
         let rope_check   = rope_mut.clone();
 
         TestBuilder::new()
-            .expect_message(move |msg: TestMessage| {
-                match msg {
-                    TestMessage::RopeChanged(update) => {
-                        if *update == RopeAction::ReplaceAttributes(0..0, vec!['H', 'e'], 7) {
-                            Ok(())
-                        } else {
-                            Err(format!("Unexpected first initial action: {:?}", *update))
-                        }
-                    }
-                }
-            })
-            .expect_message(move |msg: TestMessage| {
-                match msg {
-                    TestMessage::RopeChanged(update) => {
-                        if *update == RopeAction::ReplaceAttributes(2..2, vec!['l'], 0) {
-                            Ok(())
-                        } else {
-                            Err(format!("Unexpected second initial action: {:?}", *update))
-                        }
-                    }
-                }
-            })
-            .expect_message(move |msg: TestMessage| {
-                match msg {
-                    TestMessage::RopeChanged(update) => {
-                        if *update == RopeAction::ReplaceAttributes(3..3, vec!['l', 'o'], 9) {
-                            Ok(())
-                        } else {
-                            Err(format!("Unexpected third initial action: {:?}", *update))
+            // The first two of the initial actions: each attribute range in the source rope results in one
+            // action, but the order and positions of those actions are an implementation detail of how the
+            // initial state is generated, so they're not checked individually
+            .expect_message(move |_msg: TestMessage| Ok(()))
+            .expect_message(move |_msg: TestMessage| Ok(()))
+            .expect_message({
+                let mirror_check = mirror.clone();
+                let rope_check   = rope_mut.clone();
+
+                move |msg: TestMessage| {
+                    match msg {
+                        TestMessage::RopeChanged(_update) => {
+                            // This is the last of the initial actions, so the mirror should now reproduce the
+                            // source rope exactly (cells and attributes)
+                            let source_state = rope_state(&rope_check.get());
+                            let mirror_state = rope_state(&mirror_check.lock().unwrap());
+
+                            if mirror_state == source_state {
+                                Ok(())
+                            } else {
+                                Err(format!("Mirror does not match source after the initial state: mirror {:?}, source {:?}", mirror_state, source_state))
+                            }
                         }
                     }
                 }
