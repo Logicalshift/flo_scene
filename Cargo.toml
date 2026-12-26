@@ -16,3 +16,6 @@ flo_scene_pipe          = { path = "./pipe" }
 flo_scene_wasm          = { path = "./wasm" }
 flo_scene_guest         = { path = "./guest-nostd" }
 flo_scene_binding       = { path = "./binding" }
+
+flo_rope                = { git = "https://github.com/Logicalshift/flo_rope", branch = "v0.2" }
+flo_binding             = { git = "https://github.com/Logicalshift/flo_binding", branch = "v3.0" }
